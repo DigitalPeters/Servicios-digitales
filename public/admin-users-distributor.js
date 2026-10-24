@@ -203,19 +203,7 @@ async function repairResellerByEmail(){
 }
 
 async function addResellerBalance(){
-  try{
-    const data = await api('/api/distributor/add-balance', {
-      method:'POST',
-      body: JSON.stringify({
-        user_id: Number(resellerBalanceSelect.value),
-        amount: resellerBalanceAmount.value,
-        note: resellerBalanceNote.value
-      })
-    });
-    showMessage(data.message || 'Saldo agregado');
-    resellerBalanceAmount.value = resellerBalanceNote.value = '';
-    await loadDistributorPanel();
-  }catch(e){ showMessage(e.message,'error'); }
+  showMessage('Solo el administrador principal puede agregar o descontar saldo. Solicita la recarga al administrador.', 'error');
 }
 
 async function loadDistributorPrices(){

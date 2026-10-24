@@ -5591,7 +5591,7 @@ app.delete("/api/admin/users/:userId", authMiddleware, adminMiddleware, async (r
 });
 
 // ADMIN: AGREGAR / QUITAR SALDO — VERSIÓN MAESTRA CON LIBRO DE MOVIMIENTOS
-app.post("/api/admin/add-balance", authMiddleware, adminMiddleware, async (req, res) => {
+app.post("/api/admin/add-balance", authMiddleware, adminMiddleware, mainAdminMiddleware, async (req, res) => {
   const client = await pool.connect();
   try {
     const { user_id, amount, note } = req.body;
@@ -5637,7 +5637,7 @@ app.post("/api/admin/add-balance", authMiddleware, adminMiddleware, async (req, 
   } finally { client.release(); }
 });
 
-app.post("/api/admin/remove-balance", authMiddleware, adminMiddleware, async (req, res) => {
+app.post("/api/admin/remove-balance", authMiddleware, adminMiddleware, mainAdminMiddleware, async (req, res) => {
   const client = await pool.connect();
   try {
     const { user_id, amount, note } = req.body;
@@ -10040,29 +10040,15 @@ app.post("/api/distributor/earnings/transfer", authMiddleware, distributorMiddle
   }
 });
 
+// SEGURIDAD: los distribuidores no pueden crear ni descontar saldo de vendedores.
+// El saldo solo puede ajustarlo el administrador mediante /api/admin/add-balance
+// o /api/admin/remove-balance, protegidos por authMiddleware + adminMiddleware.
+// Se conserva esta ruta para responder explícitamente a clientes antiguos sin modificar datos.
 app.post("/api/distributor/add-balance", authMiddleware, distributorMiddleware, async (req, res) => {
-  try {
-    const { user_id, amount, note } = req.body;
-    const amountNumber = Number(amount);
-
-    if (!user_id || !amountNumber || amountNumber <= 0) {
-      return res.status(400).json({ error: "Vendedor y cantidad son obligatorios" });
-    }
-
-    const result = await pool.query(
-      `UPDATE users SET balance = balance + $1 WHERE id = $2 AND owner_user_id = $3`,
-      [amountNumber, user_id, req.user.id]
-    );
-
-    if (result.rowCount === 0) {
-      return res.status(404).json({ error: "Vendedor no encontrado" });
-    }
-
-    res.json({ message: `Saldo agregado al vendedor${note ? ": " + note : ""}` });
-  } catch (err) {
-    console.error(err.message);
-    res.status(500).json({ error: "Error agregando saldo al vendedor" });
-  }
+  return res.status(403).json({
+    error: "No tienes permiso para agregar saldo a tus vendedores. Solicita la recarga al administrador principal.",
+    code: "ADMIN_BALANCE_ONLY"
+  });
 });
 
 

@@ -486,12 +486,9 @@
             <input id="resellerPassword" type="password" placeholder="Contraseña" />
             <button class="primary-btn" onclick="createReseller()">Crear vendedor</button>
           </div>
-          <div class="panel">
-            <h2>Agregar saldo a vendedor</h2>
-            <select id="resellerBalanceSelect"></select>
-            <input id="resellerBalanceAmount" type="number" step="0.01" placeholder="Cantidad" />
-            <input id="resellerBalanceNote" placeholder="Nota" />
-            <button class="green-btn" onclick="addResellerBalance()">Agregar saldo</button>
+          <div class="panel" id="distributorBalancePanel">
+            <h2>Saldo de vendedores</h2>
+            <p class="small-text">Por seguridad, solo el administrador principal puede agregar o descontar saldo. Solicita la recarga al administrador; los movimientos quedan registrados en el historial.</p>
           </div>
         </div>
         <div class="panel">
@@ -974,7 +971,7 @@
 <script src="dashboard-stock-alerts.js?v=4"></script>
 <script src="app.js?v=31"></script>
 <script src="quarantine.js?v=2"></script>
-<script src="admin-users-distributor.js?v=11"></script>
+<script src="admin-users-distributor.js?v=12"></script>
 <script src="admin-user-activity.js?v=1"></script>
 <script src="admin-profit-quality.js?v=5"></script>
 <script src="master-admin.js?v=1.8.2"></script>
