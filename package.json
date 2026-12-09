@@ -1,7 +1,7 @@
 {
   "name": "servicios-digitales",
-  "version": "1.8.9",
-  "description": "Servicios Digitales Peters · Master estable V1.8",
+  "version": "1.9.0",
+  "description": "Servicios Digitales Peters · Master estable V1.9",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

@@ -145,6 +145,7 @@
         ? Math.floor(Number(row.dias_restantes.days || 0))
         : Math.floor(Number(row.dias_restantes || 0));
       const vida = dias > 0 ? `${dias} días` : '¡Vencida!';
+      const fmtDate = value => { const raw=String(value||'').slice(0,10); return /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw.split('-').reverse().join('/') : '—'; };
       const border = dias < 5 ? 'border-left:4px solid #ef4444;' : '';
       return `
         <div class="quarantine-item" data-id="${id}" style="${border}">
@@ -153,7 +154,9 @@
               <div class="quarantine-platform">${esc(row.platform || '')}</div>
               <div class="quarantine-email">📧 ${esc(row.account_email || '-')}</div>
               <div class="quarantine-profile">👤 ${esc(row.profile_name || 'Principal')} | PIN: ${esc(row.profile_pin || '—')}</div>
-              <div class="quarantine-life">⏳ Vida restante: <strong>${esc(vida)}</strong></div>
+              <div class="quarantine-life">📅 Compra del perfil: <strong>${esc(fmtDate(row.official_purchase_date))}</strong> · Vencimiento perfil: <strong>${esc(fmtDate(row.expires_at))}</strong></div>
+              <div class="quarantine-life">🏠 Vencimiento cuenta madre: <strong>${esc(fmtDate(row.mother_expiration_date))}</strong></div>
+              <div class="quarantine-life">⏳ Vida restante del perfil: <strong>${esc(vida)}</strong></div>
             </div>
             <div class="quarantine-actions">
               <label class="field-label" style="margin-bottom:6px">Nueva contraseña</label>

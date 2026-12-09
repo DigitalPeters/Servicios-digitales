@@ -346,6 +346,27 @@ window.loadPlatformInventory = async function(page = currentInventoryPage) {
 }
 
 
+window.openActiveAccountsReport = async function(){
+  try{
+    const data=await api('/api/admin/reports/active-platform-accounts');
+    const old=document.getElementById('activeAccountsReportModal');old?.remove();
+    const modal=document.createElement('div');modal.id='activeAccountsReportModal';modal.className='modal-overlay';
+    const opts=(items)=>items.map(v=>`<option value="${safeText(v)}">${safeText(v)}</option>`).join('');
+    modal.innerHTML=`<div class="modal-card" style="max-width:1100px;width:96%;max-height:90vh;overflow:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px"><h3>📋 Cuentas vigentes sin reportes de falla</h3><button class="modal-close-btn" data-close>×</button></div>
+      <div class="two-row" style="margin:12px 0"><div><label class="field-label">Producto</label><select id="activeReportProduct"><option value="">Todos los productos</option>${opts(data.products||[])}</select></div><div><label class="field-label">Proveedor</label><select id="activeReportProvider"><option value="">Todos los proveedores</option>${opts(data.providers||[])}</select></div></div>
+      <div id="activeReportRows"></div><div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="outline-btn" data-close>Cerrar</button></div>
+    </div>`;
+    document.body.appendChild(modal);
+    const render=rows=>{const box=modal.querySelector('#activeReportRows');box.innerHTML=rows.length?`<div class="table-wrap"><table class="mini-table"><thead><tr><th>Producto</th><th>Proveedor</th><th>Correo / contraseña</th><th>Perfil / PIN</th><th>Estado</th><th>Compra perfil</th><th>Vence perfil</th><th>Vence madre</th></tr></thead><tbody>${rows.map(r=>`<tr><td>${safeText(r.product_name||r.platform||'')}</td><td>${safeText(r.provider_name||'Sin proveedor')}</td><td>${safeText(r.account_email||'')}<br>${safeText(r.account_password||'')}</td><td>${safeText(r.profile_name||'Principal')}<br>${safeText(r.profile_pin||'—')}</td><td>${safeText(r.status||'')}</td><td>${safeText(String(r.profile_purchase_date||r.official_purchase_date||'').slice(0,10)||'—')}</td><td>${safeText(String(r.profile_expiration_date||'').slice(0,10)||'—')}</td><td>${safeText(String(r.mother_expiration_date||'').slice(0,10)||'—')}</td></tr>`).join('')}</tbody></table></div>`:'<p class="small-text">No hay cuentas vigentes que coincidan con estos filtros.</p>';};
+    render(data.rows||[]);
+    const refresh=async()=>{const q=new URLSearchParams();const product=modal.querySelector('#activeReportProduct').value;const provider=modal.querySelector('#activeReportProvider').value;if(product)q.set('product',product);if(provider)q.set('provider',provider);const fresh=await api('/api/admin/reports/active-platform-accounts?'+q.toString());render(fresh.rows||[]);};
+    modal.querySelector('#activeReportProduct').addEventListener('change',()=>refresh().catch(e=>showMessage(e.message,'error')));
+    modal.querySelector('#activeReportProvider').addEventListener('change',()=>refresh().catch(e=>showMessage(e.message,'error')));
+    modal.addEventListener('click',ev=>{if(ev.target===modal||ev.target.closest('[data-close]'))modal.remove();});
+  }catch(e){showMessage(e.message||'No se pudo abrir el reporte','error');}
+};
+
 async function verHistorialRecuperacion() {
   const res = await fetch('/api/admin/recovery-history', { 
     headers: { 'Authorization': 'Bearer ' + localStorage.getItem('token') } 
@@ -502,12 +523,31 @@ function calculateReportRefundInfo(report){
 const __reportActionBusy = new Set();
 
 
+// Clasificación obligatoria del reemplazo: separa fallas de cuenta, perfil y dispositivo.
+function collectReplacementClassification(){
+  const answer=prompt('¿Cuál es el motivo del reemplazo?\n\n1) Falla de cuenta madre (todos sus perfiles)\n2) Falla de un perfil específico\n3) Problema del dispositivo del cliente\n4) Otro motivo','2');
+  if(answer===null) throw new Error('Reemplazo cancelado');
+  const map={'1':'mother_failure','2':'profile_failure','3':'customer_device','4':'other'};
+  const replacement_reason=map[String(answer).trim()];
+  if(!replacement_reason) throw new Error('Selecciona una opción válida para el motivo del reemplazo.');
+  let previous_account_action='keep_blocked';
+  if(replacement_reason==='customer_device'){
+    const action=prompt('¿Qué hacemos con el perfil anterior?\n\n1) Devolver a inventario (solo si verificaste que funciona)\n2) Mantener bloqueado en cuarentena para revisión\n3) Marcar como fallido','2');
+    if(action===null) throw new Error('Reemplazo cancelado');
+    const actions={'1':'return_inventory','2':'keep_blocked','3':'mark_failed'};
+    previous_account_action=actions[String(action).trim()];
+    if(!previous_account_action) throw new Error('Selecciona una acción válida para el acceso anterior.');
+  }
+  return {replacement_reason,previous_account_action};
+}
+
 // Reemplazo automático desde inventario
 async function replaceReportedAccountAuto(reportId){
   if(__reportActionBusy.has(Number(reportId))) return;
   __reportActionBusy.add(Number(reportId));
   try{
     if(!confirm('¿Reemplazar esta cuenta usando una cuenta disponible del inventario automático?')) return;
+    const classification=collectReplacementClassification();
 
     let reportedAccountId = 0;
     try {
@@ -543,7 +583,8 @@ async function replaceReportedAccountAuto(reportId){
 
     const body = {
       manual:false,
-      replacement_account_id: Number(options[idx].id)
+      replacement_account_id: Number(options[idx].id),
+      ...classification
     };
     if(reportedAccountId) body.reported_account_id = reportedAccountId;
 
@@ -591,6 +632,7 @@ async function submitReplaceManual(reportId){
     const profile_name=(document.getElementById('rm_profile')?.value||'').trim();
     const profile_pin=(document.getElementById('rm_pin')?.value||'').trim();
     const access_url=(document.getElementById('rm_url')?.value||'').trim();
+    const classification=collectReplacementClassification();
 
     if(!account_email || !account_password){
       throw new Error('Correo y contraseña son obligatorios para reemplazo manual.');
@@ -598,6 +640,7 @@ async function submitReplaceManual(reportId){
 
     const body = {
       manual:true,
+      ...classification,
       account_email,
       account_password,
       profile_name,
@@ -3273,8 +3316,9 @@ window.buyProduct = async function(productId){
   window.replaceReportedAccount=async function(reportId){
     try {
       const comboAccountId=await chooseComboAccount(reportId);
+      const classification=collectReplacementClassification();
       const useManual=confirm('¿Capturar manualmente la cuenta de reemplazo?\n\nAceptar = Manual\nCancelar = Elegir del inventario disponible');
-      let body={};
+      let body={...classification};
       if(comboAccountId) body.reported_account_id=comboAccountId;
 
       if(useManual) {
@@ -4017,27 +4061,34 @@ async function loadExpiringAlerts() {
       return;
     }
 
-    list.innerHTML = accounts.map(acc => {
-      const fechaVence = asLocalServiceDate(acc.expires_at);
-      const opcionesFecha = { weekday: 'long', year: 'numeric', month: 'short', day: 'numeric' };
-      const textoVence = fechaVence.toLocaleDateString('es-MX', opcionesFecha);
-      const days = Number(acc.days_remaining || 0);
-      const when = days === 0 ? 'Vence hoy' : days === 1 ? 'Vence mañana' : `Vence en ${days} días`;
+    const grouped = new Map();
+    accounts.forEach(acc=>{
+      const key=`${String(acc.product_name||'Streaming').toLowerCase()}|${String(acc.account_email||'').toLowerCase()}`;
+      if(!grouped.has(key)) grouped.set(key,{product_name:acc.product_name||'Streaming',account_email:acc.account_email||'',account_password:acc.account_password||'',profiles:[]});
+      grouped.get(key).profiles.push(acc);
+    });
 
-      return `
-        <div class="item" style="border: 1px solid #ffcc80; background: #fff8e1; margin-bottom: 10px; padding: 12px; border-radius: 10px;">
-          <div style="display:flex; justify-content:space-between; align-items: center; gap:12px; flex-wrap:wrap;">
-            <div>
-              <b style="color: #d84315; font-size: 16px;">${safeText(when)} · ${safeText(textoVence)}</b><br>
-              <span style="font-size: 14px; font-weight: bold;">${safeText(acc.product_name || 'Streaming')}</span>
-            </div>
-            <div style="text-align: right;">
-              <span style="font-size: 13px;"><b>Pedido:</b> #${Number(acc.id || 0)}</span><br>
-              <span class="small-text">Ciclo de 30 días</span>
-            </div>
-          </div>
-        </div>
-      `;
+    list.innerHTML = [...grouped.values()].map(group => {
+      const profiles=group.profiles.map(acc=>{
+        const fechaVence=asLocalServiceDate(acc.expires_at);
+        const fechaCompra=asLocalServiceDate(acc.purchase_date);
+        const textoVence=fechaVence.toLocaleDateString('es-MX',{day:'2-digit',month:'2-digit',year:'numeric'});
+        const textoCompra=fechaCompra.toLocaleDateString('es-MX',{day:'2-digit',month:'2-digit',year:'numeric'});
+        const days=Number(acc.days_remaining||0);
+        const when=days===0?'Vence hoy':days===1?'Vence mañana':`Vence en ${days} días`;
+        return `<div style="border-top:1px solid #e5e7eb;margin-top:10px;padding-top:10px;">
+          <b>Perfil ${safeText(acc.profile_name||'Principal')}</b>
+          <div class="small-text"><b>Vendedor:</b> ${safeText(acc.seller_name||'No identificado')}</div>
+          <div class="small-text"><b>Compra:</b> ${safeText(textoCompra)} · <b>Vence:</b> ${safeText(textoVence)}</div>
+          <div style="font-weight:800;color:${days<=1?'#c62828':'#1976d2'};margin-top:3px;">⏰ ${safeText(when)}</div>
+        </div>`;
+      }).join('');
+      return `<div class="item" style="border:1px solid #ffcc80;background:#fff8e1;margin-bottom:12px;padding:14px;border-radius:10px;">
+        <div style="font-size:16px;font-weight:800;color:#d84315;">${safeText(group.product_name)}</div>
+        <div class="small-text" style="margin-top:5px;"><b>Correo:</b> ${safeText(group.account_email||'No disponible')}</div>
+        <div class="small-text"><b>Contraseña:</b> ${safeText(group.account_password||'No disponible')}</div>
+        ${profiles}
+      </div>`;
     }).join('');
 
   } catch (e) {

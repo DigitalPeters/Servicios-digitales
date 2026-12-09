@@ -524,17 +524,23 @@ async function recordBalanceLedger(client, {
   }
 }
 
-async function linkOrderPlatformAccount(client, orderId, accountId, userId, relationType = 'purchase') {
+async function linkOrderPlatformAccount(client, orderId, accountId, userId, relationType = 'purchase', purchaseDate = null, expirationDate = null) {
   const oid = Number(orderId || 0);
   const aid = Number(accountId || 0);
   if (!oid || !aid) return;
   await client.query(
-    `INSERT INTO order_platform_accounts(order_id, platform_account_id, user_id, relation_type)
-     VALUES ($1,$2,$3,$4)
+    `INSERT INTO order_platform_accounts(order_id, platform_account_id, user_id, relation_type, purchase_date, expires_at)
+     VALUES (
+       $1,$2,$3,$4,
+       COALESCE($5::date,(SELECT ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date FROM orders o WHERE o.id=$1)),
+       COALESCE($6::date, COALESCE($5::date,(SELECT ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date FROM orders o WHERE o.id=$1)) + 28)
+     )
      ON CONFLICT (order_id, platform_account_id)
      DO UPDATE SET user_id = COALESCE(order_platform_accounts.user_id, EXCLUDED.user_id),
-                   relation_type = CASE WHEN order_platform_accounts.relation_type = 'replacement' THEN 'replacement' ELSE EXCLUDED.relation_type END`,
-    [oid, aid, userId ? Number(userId) : null, String(relationType || 'purchase')]
+                   relation_type = CASE WHEN order_platform_accounts.relation_type = 'replacement' THEN 'replacement' ELSE EXCLUDED.relation_type END,
+                   purchase_date = COALESCE(order_platform_accounts.purchase_date, EXCLUDED.purchase_date),
+                   expires_at = COALESCE(order_platform_accounts.expires_at, EXCLUDED.expires_at)`,
+    [oid, aid, userId ? Number(userId) : null, String(relationType || 'purchase'), purchaseDate || null, expirationDate || null]
   );
 }
 
@@ -547,23 +553,31 @@ async function linkOrderPlatformAccount(client, orderId, accountId, userId, rela
 const ORDER_ACCOUNT_LINKS_CTE = `
   WITH linked_order_accounts AS (
     SELECT opa.order_id, opa.platform_account_id, COALESCE(NULLIF(opa.relation_type,''),'purchase') AS relation_type,
-           COALESCE(opa.created_at, NOW()) AS linked_at
+           COALESCE(opa.created_at, NOW()) AS linked_at, opa.purchase_date, opa.expires_at
     FROM order_platform_accounts opa
+    WHERE COALESCE(opa.relation_type,'purchase') <> 'returned_inventory'
     UNION ALL
-    SELECT o.id, o.assigned_platform_account_id, 'purchase', COALESCE(o.created_at, NOW())
+    SELECT o.id, o.assigned_platform_account_id, 'purchase', COALESCE(o.created_at, NOW()),
+           ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,
+           (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 28)
     FROM orders o
     WHERE o.assigned_platform_account_id IS NOT NULL
     UNION ALL
-    SELECT pa.assigned_order_id, pa.id, 'purchase', COALESCE(pa.delivered_at, pa.created_at, NOW())
+    SELECT pa.assigned_order_id, pa.id, 'purchase', COALESCE(pa.delivered_at, pa.created_at, NOW()),
+           ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,
+           (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 28)
     FROM platform_accounts pa
     JOIN orders o ON o.id = pa.assigned_order_id
     WHERE pa.assigned_order_id IS NOT NULL
     UNION ALL
-    SELECT arl.order_id, arl.account_id, 'recovery', COALESCE(arl.recovered_at, NOW())
+    SELECT arl.order_id, arl.account_id, 'recovery', COALESCE(arl.recovered_at, NOW()),
+           ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,
+           (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 28)
     FROM account_recovery_log arl
+    JOIN orders o ON o.id=arl.order_id
   ), resolved_order_accounts AS (
     SELECT DISTINCT ON (order_id, platform_account_id)
-           order_id, platform_account_id, relation_type, linked_at
+           order_id, platform_account_id, relation_type, linked_at, purchase_date, expires_at
     FROM linked_order_accounts
     WHERE order_id IS NOT NULL AND platform_account_id IS NOT NULL
     ORDER BY order_id, platform_account_id,
@@ -612,7 +626,8 @@ async function markAccountAsSold(client, accountId, orderId, userId, isReusableS
 async function markFailedAccountEmailGroup(client, {
   reportedAccountId,
   accountEmail,
-  ownerAdminId
+  ownerAdminId,
+  scope = 'mother'
 }) {
   const accountId = Number(reportedAccountId || 0);
 
@@ -623,6 +638,13 @@ async function markFailedAccountEmailGroup(client, {
       totalMarked: 0,
       accountIds: []
     };
+  }
+
+  // Una falla de perfil bloquea exclusivamente el acceso reportado.
+  // Solo una falla confirmada de cuenta madre retira también perfiles hermanos.
+  if (scope === 'profile') {
+    const onlyResult = await client.query(`UPDATE platform_accounts SET status='failed' WHERE id=$1 RETURNING id`, [accountId]);
+    return { reportedAccountMarked: onlyResult.rowCount, availableSiblingsMarked: 0, totalMarked: onlyResult.rowCount, accountIds: onlyResult.rows.map(r => Number(r.id)), motherAccountId: null, cycleDate: null };
   }
 
   // El perfil exacto reportado siempre se marca como failed. Los demás perfiles
@@ -1751,6 +1773,9 @@ async function initDatabase() {
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_order_platform_accounts_order ON order_platform_accounts(order_id)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_order_platform_accounts_account ON order_platform_accounts(platform_account_id)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_order_platform_accounts_user ON order_platform_accounts(user_id)`);
+  await pool.query(`ALTER TABLE order_platform_accounts ADD COLUMN IF NOT EXISTS purchase_date DATE`);
+  await pool.query(`ALTER TABLE order_platform_accounts ADD COLUMN IF NOT EXISTS expires_at DATE`);
+  await pool.query(`UPDATE order_platform_accounts opa SET purchase_date = COALESCE(opa.purchase_date,((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date), expires_at = COALESCE(opa.expires_at,COALESCE(opa.purchase_date,((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date)+28) FROM orders o WHERE o.id=opa.order_id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory' AND (opa.purchase_date IS NULL OR opa.expires_at IS NULL)`);
 
   // Backfill seguro para pedidos históricos. Se toman tanto la cuenta principal
   // guardada en orders como las cuentas que todavía conservan assigned_order_id.
@@ -1769,6 +1794,7 @@ async function initDatabase() {
     WHERE pa.assigned_order_id IS NOT NULL
     ON CONFLICT (order_id, platform_account_id) DO NOTHING
   `);
+  await pool.query(`UPDATE order_platform_accounts opa SET purchase_date = COALESCE(opa.purchase_date, ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date), expires_at = COALESCE(opa.expires_at, COALESCE(opa.purchase_date, ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date) + 28) FROM orders o WHERE o.id=opa.order_id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory'`);
   // El comprador real del pedido manda sobre el user_id histórico de la relación.
   // No usamos opa.user_id como filtro de autorización porque registros antiguos pueden
   // conservar un user_id nulo/desactualizado aunque orders.user_id sea correcto.
@@ -2104,6 +2130,8 @@ async function initDatabase() {
   await pool.query(`ALTER TABLE account_reports ADD COLUMN IF NOT EXISTS order_id INTEGER`);
   await pool.query(`ALTER TABLE account_reports ADD COLUMN IF NOT EXISTS reported_account_id INTEGER`);
   await pool.query(`ALTER TABLE account_reports ADD COLUMN IF NOT EXISTS replacement_account_id INTEGER`);
+  await pool.query(`ALTER TABLE account_reports ADD COLUMN IF NOT EXISTS replacement_reason TEXT DEFAULT ''`);
+  await pool.query(`ALTER TABLE account_reports ADD COLUMN IF NOT EXISTS previous_account_action TEXT DEFAULT ''`);
   await pool.query(`ALTER TABLE account_reports ADD COLUMN IF NOT EXISTS refund_amount NUMERIC DEFAULT 0`);
   await pool.query(`ALTER TABLE account_reports ADD COLUMN IF NOT EXISTS resolution_type TEXT DEFAULT ''`);
 
@@ -2449,7 +2477,8 @@ function buildDeliveredAccountData(assignedAccount, productName = "", productCat
 async function findReportedPurchase(client, userId, accountEmail) {
   const normalizedEmail = String(accountEmail || '').trim();
   const result = await client.query(
-    `SELECT
+    `${ORDER_ACCOUNT_LINKS_CTE}
+     SELECT
        o.id AS order_id,
        o.user_id,
        o.amount,
@@ -2466,12 +2495,12 @@ async function findReportedPurchase(client, userId, accountEmail) {
        pa.account_email,
        pa.status AS account_status,
        pa.owner_admin_id
-     FROM order_platform_accounts opa
-     JOIN orders o ON o.id = opa.order_id
-     JOIN platform_accounts pa ON pa.id = opa.platform_account_id
+     FROM resolved_order_accounts roa
+     JOIN orders o ON o.id = roa.order_id
+     JOIN platform_accounts pa ON pa.id = roa.platform_account_id
      JOIN products p ON p.id = o.product_id
-     WHERE opa.user_id = $1
-       AND o.user_id = $1
+     WHERE o.user_id = $1
+       AND COALESCE(roa.relation_type,'purchase') <> 'returned_inventory'
        AND lower(trim(COALESCE(pa.account_email,''))) = lower($2)
        AND o.status = 'exito'
        AND lower(COALESCE(pa.status,'')) NOT IN ('failed','discarded','recovery_pending')
@@ -2484,7 +2513,7 @@ async function findReportedPurchase(client, userId, accountEmail) {
        )
      ORDER BY
        CASE WHEN pa.id = o.assigned_platform_account_id THEN 0 ELSE 1 END,
-       opa.created_at DESC,
+       roa.linked_at DESC,
        o.id DESC,
        pa.id DESC
      LIMIT 1`,
@@ -2893,10 +2922,10 @@ function getValidExpirationDate(value, deliveryDate) {
 
 function buildCurrentAccountDeliveryBlock(account, fallbackDeliveryDate = null) {
   const originalPurchaseDate = getValidDeliveryDate(
-    account?.official_purchase_date,
+    account?.sale_purchase_date || account?.official_purchase_date,
     fallbackDeliveryDate || account?.delivered_at
   );
-  const expirationDate = getValidExpirationDate(account?.expires_at, originalPurchaseDate);
+  const expirationDate = getValidExpirationDate(account?.sale_expires_at || account?.expires_at, originalPurchaseDate);
   const lines = [
     `📌 Plataforma: ${String(account?.platform || account?.product_name || '').toUpperCase()}`,
     `🆔 Cuenta entregada: ${Number(account?.id || 0) || ''}`,
@@ -2963,11 +2992,13 @@ async function getCurrentOrderDeliveryState(client, orderId) {
     `SELECT pa.id, pa.platform, pa.product_name, pa.account_email, pa.account_password,
             pa.profile_name, pa.profile_pin, pa.access_url, pa.extra_data, pa.status,
             pa.assigned_order_id, pa.assigned_user_id, pa.delivered_at, pa.expires_at,
-            pa.official_purchase_date, pa.mother_account_id
+            pa.official_purchase_date, pa.mother_account_id,
+            opa.purchase_date AS sale_purchase_date, opa.expires_at AS sale_expires_at
      FROM order_platform_accounts opa
      JOIN platform_accounts pa ON pa.id = opa.platform_account_id
      WHERE opa.order_id = $1
        AND opa.user_id = $2
+       AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory'
        AND lower(COALESCE(pa.status,'')) NOT IN ('failed','discarded','recovery_pending')
      ORDER BY CASE WHEN pa.id = (SELECT assigned_platform_account_id FROM orders WHERE id=$1) THEN 0 ELSE 1 END,
               opa.id ASC`,
@@ -4106,43 +4137,37 @@ app.get("/api/alerts/expiring", authMiddleware, async (req, res) => {
     const viewer = await getViewerContext(req.user.id);
     const scope = adminOwnedWhere(viewer, "o");
     const localToday = `(NOW() AT TIME ZONE 'America/Mexico_City')::date`;
-
     const result = await pool.query(`
-      WITH renewal_orders AS (
-        SELECT
-          o.id,
-          COALESCE(NULLIF(o.product_name_snapshot,''), p.name, 'Producto') AS product_name,
-          o.created_at,
-          (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 30) AS expires_at
-        FROM orders o
-        LEFT JOIN products p ON p.id = o.product_id
-        WHERE o.status = 'exito'
-          AND COALESCE(o.refunded,0) = 0
-          AND ${scope.clause}
-          AND (
-            NULLIF(TRIM(COALESCE(o.delivered_account_data,'')),'') IS NOT NULL
-            OR EXISTS (
-            SELECT 1
-            FROM platform_accounts pa_check
-            WHERE COALESCE(pa_check.owner_admin_id,0) = COALESCE(o.owner_admin_id,0)
-              AND (
-                pa_check.assigned_order_id = o.id
-                OR pa_check.id = o.assigned_platform_account_id
-                OR EXISTS (
-                  SELECT 1 FROM account_recovery_log arl_check
-                  WHERE arl_check.order_id = o.id AND arl_check.account_id = pa_check.id
-                )
-              )
-            )
-          )
-      )
-      SELECT id, product_name, created_at, expires_at,
-             (expires_at - ${localToday})::int AS days_remaining
-      FROM renewal_orders
-      WHERE expires_at BETWEEN ${localToday} AND (${localToday} + 3)
-      ORDER BY expires_at ASC, id ASC
+      ${ORDER_ACCOUNT_LINKS_CTE}
+      SELECT DISTINCT ON (o.id, pa.id)
+        o.id AS order_id,
+        pa.id AS account_id,
+        COALESCE(NULLIF(o.product_name_snapshot,''), p.name, pa.product_name, pa.platform, 'Streaming') AS product_name,
+        pa.platform,
+        pa.account_email,
+        pa.account_password,
+        pa.profile_name,
+        pa.profile_pin,
+        COALESCE(NULLIF(u.name,''), u.email, 'Vendedor') AS seller_name,
+        COALESCE(roa.purchase_date, pa.official_purchase_date, (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date)) AS purchase_date,
+        COALESCE(roa.expires_at, ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date, pa.official_purchase_date + 28,
+          (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 28)) AS expires_at,
+        (COALESCE(roa.expires_at, ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date, pa.official_purchase_date + 28,
+          (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 28)) - ${localToday})::int AS days_remaining
+      FROM resolved_order_accounts roa
+      JOIN platform_accounts pa ON pa.id=roa.platform_account_id
+      JOIN orders o ON o.id=roa.order_id
+      LEFT JOIN products p ON p.id=o.product_id
+      LEFT JOIN users u ON u.id=o.user_id
+      WHERE o.status='exito' AND COALESCE(o.refunded,0)=0
+        AND ${scope.clause}
+        AND lower(COALESCE(pa.status,'')) NOT IN ('failed','discarded','recovery_pending')
+        AND lower(COALESCE(p.product_type,'')) NOT IN ('tramite','trámite')
+        AND lower(COALESCE(p.category,'')) NOT LIKE '%tramite%'
+        AND COALESCE(roa.expires_at, ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date, pa.official_purchase_date + 28,
+          (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 28)) BETWEEN ${localToday} AND (${localToday}+3)
+      ORDER BY o.id, pa.id, CASE WHEN roa.relation_type='replacement' THEN 0 ELSE 1 END, roa.linked_at DESC
     `, scope.params);
-
     res.json(result.rows);
   } catch (err) {
     console.error("Error buscando cuentas por vencer:", err);
@@ -4155,38 +4180,21 @@ app.get("/api/alerts/count", authMiddleware, async (req, res) => {
     const viewer = await getViewerContext(req.user.id);
     const scope = adminOwnedWhere(viewer, "o");
     const localToday = `(NOW() AT TIME ZONE 'America/Mexico_City')::date`;
-
     const result = await pool.query(`
-      WITH renewal_orders AS (
-        SELECT
-          o.id,
-          (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 30) AS expires_at
-        FROM orders o
-        WHERE o.status = 'exito'
-          AND COALESCE(o.refunded,0) = 0
-          AND ${scope.clause}
-          AND (
-            NULLIF(TRIM(COALESCE(o.delivered_account_data,'')),'') IS NOT NULL
-            OR EXISTS (
-            SELECT 1
-            FROM platform_accounts pa_check
-            WHERE COALESCE(pa_check.owner_admin_id,0) = COALESCE(o.owner_admin_id,0)
-              AND (
-                pa_check.assigned_order_id = o.id
-                OR pa_check.id = o.assigned_platform_account_id
-                OR EXISTS (
-                  SELECT 1 FROM account_recovery_log arl_check
-                  WHERE arl_check.order_id = o.id AND arl_check.account_id = pa_check.id
-                )
-              )
-            )
-          )
-      )
-      SELECT COUNT(*)::int AS total
-      FROM renewal_orders
-      WHERE expires_at BETWEEN ${localToday} AND (${localToday} + 3)
+      ${ORDER_ACCOUNT_LINKS_CTE}
+      SELECT COUNT(DISTINCT (o.id,pa.id))::int AS total
+      FROM resolved_order_accounts roa
+      JOIN platform_accounts pa ON pa.id=roa.platform_account_id
+      JOIN orders o ON o.id=roa.order_id
+      LEFT JOIN products p ON p.id=o.product_id
+      WHERE o.status='exito' AND COALESCE(o.refunded,0)=0
+        AND ${scope.clause}
+        AND lower(COALESCE(pa.status,'')) NOT IN ('failed','discarded','recovery_pending')
+        AND lower(COALESCE(p.product_type,'')) NOT IN ('tramite','trámite')
+        AND lower(COALESCE(p.category,'')) NOT LIKE '%tramite%'
+        AND COALESCE(roa.expires_at, ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date, pa.official_purchase_date + 28,
+          (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date + 28)) BETWEEN ${localToday} AND (${localToday}+3)
     `, scope.params);
-
     res.json({ count: Number(result.rows[0]?.total || 0) });
   } catch (err) {
     console.error("Error obteniendo contador de renovaciones:", err.message);
@@ -4440,6 +4448,45 @@ app.post("/api/admin/platform-accounts", authMiddleware, adminMiddleware, async 
   } finally {
     client.release();
   }
+});
+
+app.get("/api/admin/reports/active-platform-accounts", authMiddleware, adminMiddleware, async (req,res)=>{
+  try{
+    const ownerId=getOwnerScopeFromRequest(req);
+    const product=String(req.query.product||'').trim();
+    const provider=String(req.query.provider||'').trim();
+    const result=await pool.query(`
+      SELECT pa.id, pa.platform, pa.product_name, pa.account_email, pa.account_password,
+             pa.profile_name, pa.profile_pin, pa.status, pa.official_purchase_date, pa.expires_at,
+             ma.provider_name, ma.expiration_date AS mother_expiration_date,
+             COALESCE(sale_warranty.purchase_date,pa.official_purchase_date) AS profile_purchase_date,
+             COALESCE(sale_warranty.expires_at,CASE WHEN pa.expires_at IS NOT NULL THEN ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date WHEN pa.official_purchase_date IS NOT NULL THEN pa.official_purchase_date + 28 END) AS profile_expiration_date
+      FROM platform_accounts pa
+      LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
+      LEFT JOIN LATERAL (SELECT opa.purchase_date,opa.expires_at FROM order_platform_accounts opa WHERE opa.platform_account_id=pa.id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory' ORDER BY opa.purchase_date DESC NULLS LAST,opa.id DESC LIMIT 1) sale_warranty ON TRUE
+      WHERE ($1::int IS NULL OR COALESCE(pa.owner_admin_id,ma.owner_admin_id)=$1)
+        AND lower(COALESCE(pa.status,'')) IN ('available','disponible','delivered')
+        AND (lower(COALESCE(pa.status,'')) IN ('available','disponible') OR COALESCE(sale_warranty.expires_at,CASE WHEN pa.expires_at IS NOT NULL THEN ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date WHEN pa.official_purchase_date IS NOT NULL THEN pa.official_purchase_date + 28 END) IS NULL OR COALESCE(sale_warranty.expires_at,CASE WHEN pa.expires_at IS NOT NULL THEN ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date WHEN pa.official_purchase_date IS NOT NULL THEN pa.official_purchase_date + 28 END) >= (NOW() AT TIME ZONE 'America/Mexico_City')::date)
+        AND (ma.expiration_date IS NULL OR ma.expiration_date >= (NOW() AT TIME ZONE 'America/Mexico_City')::date)
+        AND NOT EXISTS (SELECT 1 FROM account_reports ar WHERE ar.reported_account_id=pa.id)
+        AND ($2::text='' OR lower(COALESCE(NULLIF(pa.product_name,''),pa.platform,''))=lower($2))
+        AND ($3::text='' OR ($3='Sin proveedor' AND NULLIF(trim(COALESCE(ma.provider_name,'')),'') IS NULL) OR lower(trim(COALESCE(ma.provider_name,'')))=lower($3))
+      ORDER BY COALESCE(pa.product_name,pa.platform), pa.account_email, pa.profile_name, pa.id
+    `,[ownerId,product,provider]);
+    const filters=await pool.query(`
+      SELECT DISTINCT COALESCE(NULLIF(pa.product_name,''),pa.platform) AS product,
+             COALESCE(NULLIF(ma.provider_name,''),'Sin proveedor') AS provider
+      FROM platform_accounts pa LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
+      LEFT JOIN LATERAL (SELECT opa.purchase_date,opa.expires_at FROM order_platform_accounts opa WHERE opa.platform_account_id=pa.id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory' ORDER BY opa.purchase_date DESC NULLS LAST,opa.id DESC LIMIT 1) sale_warranty ON TRUE
+      WHERE ($1::int IS NULL OR COALESCE(pa.owner_admin_id,ma.owner_admin_id)=$1)
+        AND lower(COALESCE(pa.status,'')) IN ('available','disponible','delivered')
+        AND (lower(COALESCE(pa.status,'')) IN ('available','disponible') OR COALESCE(sale_warranty.expires_at,CASE WHEN pa.expires_at IS NOT NULL THEN ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date WHEN pa.official_purchase_date IS NOT NULL THEN pa.official_purchase_date + 28 END) IS NULL OR COALESCE(sale_warranty.expires_at,CASE WHEN pa.expires_at IS NOT NULL THEN ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date WHEN pa.official_purchase_date IS NOT NULL THEN pa.official_purchase_date + 28 END) >= (NOW() AT TIME ZONE 'America/Mexico_City')::date)
+        AND (ma.expiration_date IS NULL OR ma.expiration_date >= (NOW() AT TIME ZONE 'America/Mexico_City')::date)
+        AND NOT EXISTS (SELECT 1 FROM account_reports ar WHERE ar.reported_account_id=pa.id)
+      ORDER BY 1,2
+    `,[ownerId]);
+    res.json({rows:result.rows,products:[...new Set(filters.rows.map(r=>r.product).filter(Boolean))],providers:[...new Set(filters.rows.map(r=>r.provider).filter(Boolean))]});
+  }catch(err){console.error('Error reporte cuentas vigentes:',err.message);res.status(500).json({error:'No se pudo generar el reporte de cuentas vigentes.'});}
 });
 
 app.patch("/api/admin/platform-accounts/:id", authMiddleware, adminMiddleware, async (req, res) => {
@@ -5031,11 +5078,13 @@ app.get("/api/my-orders", authMiddleware, async (req, res) => {
        FROM orders
        JOIN products ON orders.product_id = products.id
        LEFT JOIN LATERAL (
-         SELECT candidate.*
-         FROM platform_accounts candidate
-         WHERE candidate.assigned_order_id = orders.id
-           AND candidate.assigned_user_id = orders.user_id
-           AND candidate.status = 'delivered'
+         SELECT candidate.*, candidate_link.purchase_date AS sale_purchase_date, candidate_link.expires_at AS sale_expires_at
+         FROM order_platform_accounts candidate_link
+         JOIN platform_accounts candidate ON candidate.id=candidate_link.platform_account_id
+         WHERE candidate_link.order_id = orders.id
+           AND candidate_link.user_id = orders.user_id
+           AND COALESCE(candidate_link.relation_type,'purchase') <> 'returned_inventory'
+           AND lower(COALESCE(candidate.status,'')) NOT IN ('failed','discarded','recovery_pending')
            AND NOT EXISTS (
              SELECT 1
              FROM account_reports replaced_report
@@ -5044,9 +5093,8 @@ app.get("/api/my-orders", authMiddleware, async (req, res) => {
                AND replaced_report.reported_account_id = candidate.id
                AND NULLIF(replaced_report.replacement_account_id, 0) IS NOT NULL
            )
-         ORDER BY CASE WHEN candidate.id = orders.assigned_platform_account_id THEN 0 ELSE 1 END,
-                  candidate.delivered_at DESC NULLS LAST,
-                  candidate.id DESC
+         ORDER BY CASE WHEN candidate_link.relation_type = 'replacement' THEN 0 ELSE 1 END,
+                  candidate_link.created_at DESC, candidate.id DESC
          LIMIT 1
        ) current_account ON true
        ${whereSql}`,
@@ -5077,6 +5125,8 @@ app.get("/api/my-orders", authMiddleware, async (req, res) => {
         current_account.profile_pin AS current_profile_pin,
         current_account.delivered_at AS current_delivered_at,
         current_account.expires_at AS current_expires_at,
+        current_account.sale_purchase_date AS current_purchase_date,
+        current_account.sale_expires_at AS current_warranty_expiration_date,
         current_account.official_purchase_date AS current_official_purchase_date,
         current_account.mother_account_id AS current_mother_account_id,
         current_account.access_url AS current_access_url,
@@ -5097,16 +5147,19 @@ app.get("/api/my-orders", authMiddleware, async (req, res) => {
               'delivered_at', active_account.delivered_at,
               'expires_at', active_account.expires_at,
               'official_purchase_date', active_account.official_purchase_date,
+              'purchase_date', active_link.purchase_date,
+              'warranty_expires_at', active_link.expires_at,
               'mother_account_id', active_account.mother_account_id,
               'access_url', active_account.access_url
-            ) ORDER BY CASE WHEN active_account.id = current_account.id THEN 0 ELSE 1 END,
-                       active_account.delivered_at DESC NULLS LAST,
-                       active_account.id ASC
+            ) ORDER BY CASE WHEN active_link.relation_type = 'replacement' THEN 0 ELSE 1 END,
+                       active_link.created_at DESC, active_account.id ASC
           )
-          FROM platform_accounts active_account
-          WHERE active_account.assigned_order_id = orders.id
-            AND active_account.assigned_user_id = orders.user_id
-            AND active_account.status = 'delivered'
+          FROM order_platform_accounts active_link
+          JOIN platform_accounts active_account ON active_account.id=active_link.platform_account_id
+          WHERE active_link.order_id = orders.id
+            AND active_link.user_id = orders.user_id
+            AND COALESCE(active_link.relation_type,'purchase') <> 'returned_inventory'
+            AND lower(COALESCE(active_account.status,'')) NOT IN ('failed','discarded','recovery_pending')
             AND NOT EXISTS (
               SELECT 1
               FROM account_reports replaced_report
@@ -5119,11 +5172,13 @@ app.get("/api/my-orders", authMiddleware, async (req, res) => {
        FROM orders
        JOIN products ON orders.product_id = products.id
        LEFT JOIN LATERAL (
-         SELECT candidate.*
-         FROM platform_accounts candidate
-         WHERE candidate.assigned_order_id = orders.id
-           AND candidate.assigned_user_id = orders.user_id
-           AND candidate.status = 'delivered'
+         SELECT candidate.*, candidate_link.purchase_date AS sale_purchase_date, candidate_link.expires_at AS sale_expires_at
+         FROM order_platform_accounts candidate_link
+         JOIN platform_accounts candidate ON candidate.id=candidate_link.platform_account_id
+         WHERE candidate_link.order_id = orders.id
+           AND candidate_link.user_id = orders.user_id
+           AND COALESCE(candidate_link.relation_type,'purchase') <> 'returned_inventory'
+           AND lower(COALESCE(candidate.status,'')) NOT IN ('failed','discarded','recovery_pending')
            AND NOT EXISTS (
              SELECT 1
              FROM account_reports replaced_report
@@ -5132,9 +5187,8 @@ app.get("/api/my-orders", authMiddleware, async (req, res) => {
                AND replaced_report.reported_account_id = candidate.id
                AND NULLIF(replaced_report.replacement_account_id, 0) IS NOT NULL
            )
-         ORDER BY CASE WHEN candidate.id = orders.assigned_platform_account_id THEN 0 ELSE 1 END,
-                  candidate.delivered_at DESC NULLS LAST,
-                  candidate.id DESC
+         ORDER BY CASE WHEN candidate_link.relation_type = 'replacement' THEN 0 ELSE 1 END,
+                  candidate_link.created_at DESC, candidate.id DESC
          LIMIT 1
        ) current_account ON true
        ${whereSql}
@@ -6323,13 +6377,26 @@ console.log("📸 FOTO RECIBIDA EN SERVER:", evidence_image ? "SÍ LLEGÓ, longi
            p.id AS product_id,
            p.name AS product_name,
            p.category AS product_category,
-           NULL::integer AS account_id,
-           p.name AS platform,
-           p.name AS account_product_name,
+           manual_account.id AS account_id,
+           COALESCE(manual_account.platform,p.name) AS platform,
+           COALESCE(manual_account.product_name,p.name) AS account_product_name,
            $2::text AS account_email,
-           'manual' AS account_status
+           COALESCE(manual_account.status,'manual') AS account_status,
+           manual_account.owner_admin_id
          FROM orders o
          JOIN products p ON p.id = o.product_id
+         LEFT JOIN LATERAL (
+           SELECT pa.id,pa.platform,pa.product_name,pa.status,pa.owner_admin_id
+           FROM platform_accounts pa
+           WHERE lower(trim(COALESCE(pa.account_email,'')))=lower(trim($2))
+             AND (COALESCE(pa.owner_admin_id,0)=COALESCE(o.owner_admin_id,0) OR pa.owner_admin_id IS NULL)
+             AND (pa.assigned_order_id IS NULL OR pa.assigned_order_id=o.id OR COALESCE(pa.reusable,0)=1)
+             AND (lower(COALESCE(pa.product_name,pa.platform,''))=lower(COALESCE(p.name,''))
+                  OR lower(COALESCE(pa.product_name,pa.platform,'')) LIKE '%'||lower(COALESCE(p.name,''))||'%'
+                  OR lower(COALESCE(p.name,'')) LIKE '%'||lower(COALESCE(pa.product_name,pa.platform,''))||'%')
+           ORDER BY CASE WHEN pa.assigned_order_id=o.id THEN 0 WHEN pa.status IN ('available','disponible') THEN 1 ELSE 2 END, pa.id DESC
+           LIMIT 1
+         ) manual_account ON TRUE
          WHERE o.user_id = $1
            AND o.status = 'exito'
            AND (
@@ -6348,6 +6415,21 @@ console.log("📸 FOTO RECIBIDA EN SERVER:", evidence_image ? "SÍ LLEGÓ, longi
       return res.status(400).json({
         error: "Solo puedes reportar un correo que hayas comprado y que fue entregado por el sistema o manualmente. Revisa que el correo esté escrito igual al de Mis pedidos."
       });
+    }
+
+    // Si el acceso salió del inventario pero la entrega manual no dejó el vínculo,
+    // reconstruimos la relación exacta pedido-perfil antes de registrar la falla.
+    if (Number(purchase.account_id || 0) > 0) {
+      await pool.query(
+        `UPDATE platform_accounts
+         SET status=CASE WHEN status IN ('available','disponible') THEN 'delivered' ELSE status END,
+             assigned_order_id=CASE WHEN assigned_order_id IS NULL OR assigned_order_id=$2 THEN $2 ELSE assigned_order_id END,
+             assigned_user_id=CASE WHEN assigned_user_id IS NULL OR assigned_order_id IS NULL OR assigned_order_id=$2 THEN $3 ELSE assigned_user_id END,
+             delivered_at=COALESCE(delivered_at,NOW())
+         WHERE id=$1 AND (assigned_order_id IS NULL OR assigned_order_id=$2 OR COALESCE(reusable,0)=1)`,
+        [purchase.account_id,purchase.order_id,userId]
+      );
+      await linkOrderPlatformAccount(pool,purchase.order_id,purchase.account_id,userId,'purchase');
     }
 
 // === INICIO DE NUEVA VALIDACIÓN: Bloquear reportes duplicados ===
@@ -6900,7 +6982,9 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
       extra_data,
       official_purchase_date,
       reported_account_id,
-      replacement_account_id
+      replacement_account_id,
+      replacement_reason,
+      previous_account_action
     } = req.body || {};
 
     await client.query("BEGIN");
@@ -6909,7 +6993,8 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
     const selectedReportedAccountId = Number(reported_account_id || 0);
 
     const reportResult = await client.query(
-      `SELECT ar.*, o.amount, o.product_id, o.created_at AS order_created_at,
+      `${ORDER_ACCOUNT_LINKS_CTE}
+       SELECT ar.*, o.amount, o.product_id, o.created_at AS order_created_at,
               o.owner_admin_id AS order_owner_admin_id,
               p.name AS product_name, p.category AS product_category,
               p.owner_admin_id AS product_owner_admin_id,
@@ -6919,6 +7004,7 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
               pa.mother_account_id AS reported_mother_account_id,
               pa.official_purchase_date AS reported_official_purchase_date,
               pa.expires_at AS reported_expires_at,
+              COALESCE(opa.purchase_date,roa.purchase_date) AS linked_purchase_date, COALESCE(opa.expires_at,roa.expires_at) AS linked_expires_at,
               (((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date) AS warranty_purchase_date,
               ((((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date) + 28) AS warranty_expiration_date,
               COALESCE(NULLIF(ar.reported_account_id, 0), NULLIF($2::int, 0)) AS resolved_reported_account_id,
@@ -6928,13 +7014,9 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
        JOIN products p ON p.id = o.product_id
        LEFT JOIN platform_accounts pa
          ON pa.id = COALESCE(NULLIF(ar.reported_account_id, 0), NULLIF($2::int, 0))
-        AND EXISTS (
-          SELECT 1 FROM order_platform_accounts opa
-          WHERE opa.order_id = ar.order_id
-            AND opa.platform_account_id = pa.id
-            AND (opa.user_id = ar.user_id OR opa.user_id IS NULL)
-        )
-       WHERE ar.id = $1
+       LEFT JOIN resolved_order_accounts roa ON roa.order_id=ar.order_id AND roa.platform_account_id=pa.id
+       LEFT JOIN order_platform_accounts opa ON opa.order_id=ar.order_id AND opa.platform_account_id=pa.id
+       WHERE ar.id = $1 AND (pa.id IS NULL OR roa.platform_account_id IS NOT NULL)
        FOR UPDATE OF ar, o`,
       [reportId, selectedReportedAccountId]
     );
@@ -6958,8 +7040,8 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
 
     // La garantía nunca se reinicia al reemplazar. Todos los reemplazos usan
     // la fecha original del pedido y vencen exactamente 28 días después.
-    const warrantyPurchaseDate = report.warranty_purchase_date || report.reported_official_purchase_date || report.order_created_at;
-    const warrantyExpirationDate = report.warranty_expiration_date || report.reported_expires_at;
+    const warrantyPurchaseDate = report.linked_purchase_date || report.reported_official_purchase_date || report.warranty_purchase_date || report.order_created_at;
+    const warrantyExpirationDate = report.linked_expires_at || report.reported_expires_at || report.warranty_expiration_date;
     const expirationForMessage = warrantyExpirationDate ? normalizeServiceDate(warrantyExpirationDate) : null;
     const now = new Date();
     const msPerDay = 24 * 60 * 60 * 1000;
@@ -6973,6 +7055,10 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
     const resolvedReportedAccountId = Number(report.resolved_reported_account_id || 0);
     const replacementProductName = report.account_product_name || report.product_name || "";
     const replacementPlatform = report.platform || report.product_category || report.product_name || "";
+    const validReplacementReasons = new Set(['mother_failure','profile_failure','customer_device','other']);
+    const reason = validReplacementReasons.has(String(replacement_reason || '')) ? String(replacement_reason) : 'other';
+    const validPreviousActions = new Set(['return_inventory','keep_blocked','mark_failed']);
+    const previousAction = validPreviousActions.has(String(previous_account_action || '')) ? String(previous_account_action) : 'keep_blocked';
 
     let newAccount = null;
 
@@ -7009,7 +7095,7 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
       );
 
       newAccount = insertAccountResult.rows[0];
-      await linkOrderPlatformAccount(client, report.order_id, newAccount.id, report.user_id, 'replacement');
+      await linkOrderPlatformAccount(client, report.order_id, newAccount.id, report.user_id, 'replacement', warrantyPurchaseDate, warrantyExpirationDate);
     } else {
       let availableResult;
 
@@ -7063,7 +7149,7 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
         [report.order_id, report.user_id, newAccount.id, warrantyExpirationDate, warrantyPurchaseDate]
       );
       newAccount = deliveredReplacementResult.rows[0] || newAccount;
-      await linkOrderPlatformAccount(client, report.order_id, newAccount.id, report.user_id, 'replacement');
+      await linkOrderPlatformAccount(client, report.order_id, newAccount.id, report.user_id, 'replacement', warrantyPurchaseDate, warrantyExpirationDate);
     }
 // Solo descontar stock cuando se toma una cuenta del inventario
 if (!(manual === true || manual === "true")) {
@@ -7078,11 +7164,23 @@ if (!(manual === true || manual === "true")) {
 
       // ----------------------------------------------
 
-    const failedGroupResult = await markFailedAccountEmailGroup(client, {
-      reportedAccountId: resolvedReportedAccountId,
-      accountEmail: failedAccountEmail,
-      ownerAdminId: failedAccountOwnerAdminId
-    });
+    let failedGroupResult = { reportedAccountMarked: 0, availableSiblingsMarked: 0, totalMarked: 0, accountIds: [], motherAccountId: report.reported_mother_account_id || null, cycleDate: null };
+    if (reason === 'mother_failure') {
+      failedGroupResult = await markFailedAccountEmailGroup(client, { reportedAccountId: resolvedReportedAccountId, accountEmail: failedAccountEmail, ownerAdminId: failedAccountOwnerAdminId, scope: 'mother' });
+    } else if (reason === 'profile_failure') {
+      failedGroupResult = await markFailedAccountEmailGroup(client, { reportedAccountId: resolvedReportedAccountId, accountEmail: failedAccountEmail, ownerAdminId: failedAccountOwnerAdminId, scope: 'profile' });
+    } else if (reason === 'customer_device') {
+      if (previousAction === 'return_inventory') {
+        await client.query(`UPDATE order_platform_accounts SET relation_type='returned_inventory' WHERE order_id=$1 AND platform_account_id=$2`, [report.order_id, resolvedReportedAccountId]);
+        await client.query(`UPDATE platform_accounts SET status='available', assigned_order_id=NULL, assigned_user_id=NULL, delivered_at=NULL, official_purchase_date=NULL, expires_at=NULL WHERE id=$1`, [resolvedReportedAccountId]);
+      } else if (previousAction === 'mark_failed') {
+        await client.query(`UPDATE platform_accounts SET status='failed' WHERE id=$1`, [resolvedReportedAccountId]);
+      } else {
+        await client.query(`UPDATE platform_accounts SET status='recovery_pending' WHERE id=$1`, [resolvedReportedAccountId]);
+      }
+    } else {
+      await client.query(`UPDATE platform_accounts SET status='recovery_pending' WHERE id=$1`, [resolvedReportedAccountId]);
+    }
 
     const currentDeliveryState = await getCurrentOrderDeliveryState(client, report.order_id);
     const deliveredAccountData = currentDeliveryState.deliveredAccountData;
@@ -7110,6 +7208,8 @@ if (!(manual === true || manual === "true")) {
            owner_admin_id = COALESCE(owner_admin_id, $4),
            status = 'reemplazo',
            resolution_type = 'reemplazo',
+           replacement_reason = $6,
+           previous_account_action = $7,
            admin_response = $2,
            reviewed_at = NOW()
        WHERE id = $3`,
@@ -7118,7 +7218,9 @@ if (!(manual === true || manual === "true")) {
         `Cuenta reemplazada correctamente (Días restantes: ${daysRemaining}).\n\n${deliveredAccountData}`,
         reportId,
         ownerAdminId,
-        resolvedReportedAccountId
+        resolvedReportedAccountId,
+        reason,
+        reason === 'customer_device' ? previousAction : (reason === 'mother_failure' ? 'mother_quarantine' : reason === 'profile_failure' ? 'profile_failed' : 'keep_blocked')
       ]
     );
 
@@ -7128,12 +7230,13 @@ if (!(manual === true || manual === "true")) {
     const baseMessage = manual === true || manual === "true"
       ? "Cuenta manual agregada y reemplazada correctamente"
       : "Cuenta reemplazada correctamente";
-    const siblingMessage = failedGroupResult.availableSiblingsMarked > 0
-      ? ` Se retiraron también ${failedGroupResult.availableSiblingsMarked} perfil(es) todavía disponible(s) de la misma cuenta madre y ciclo.`
-      : "";
+    const siblingMessage = failedGroupResult.availableSiblingsMarked > 0 ? ` Se retiraron también ${failedGroupResult.availableSiblingsMarked} perfil(es) disponibles de la misma cuenta madre.` : '';
+    const dispositionMessage = reason === 'customer_device' ? (previousAction === 'return_inventory' ? ' El acceso anterior se devolvió al inventario.' : previousAction === 'mark_failed' ? ' El acceso anterior quedó marcado como fallido.' : ' El acceso anterior quedó en cuarentena para revisión.') : reason === 'profile_failure' ? ' Solo se bloqueó el perfil reportado.' : reason === 'mother_failure' ? ' Se aplicó bloqueo a la cuenta madre y sus perfiles disponibles.' : ' El acceso anterior quedó bloqueado para revisión.';
 
     res.json({
-      message: `${baseMessage}.${siblingMessage}`.replace("correctamente..", "correctamente."),
+      message: `${baseMessage}.${siblingMessage}${dispositionMessage}`.replace("correctamente..", "correctamente."),
+      replacement_reason: reason,
+      previous_account_action: previousAction,
       delivered_account_data: deliveredAccountData,
       platform_account_id: newAccount.id,
       reported_account_id: resolvedReportedAccountId,
@@ -12068,11 +12171,16 @@ app.post("/api/admin/system/check-expirations", authMiddleware, adminMiddleware,
     const ownerId = getOwnerScopeFromRequest(req);
     await client.query('BEGIN');
     const result = await client.query(
-      `UPDATE platform_accounts
+      `UPDATE platform_accounts pa
        SET status='recovery_pending'
-       WHERE status='delivered' AND expires_at IS NOT NULL AND expires_at < NOW()
-         AND ($1::int IS NULL OR owner_admin_id=$1)
-       RETURNING id, platform, account_email`, [ownerId]
+       WHERE pa.status='delivered'
+         AND COALESCE(
+           (SELECT MAX(opa.expires_at) FROM order_platform_accounts opa WHERE opa.platform_account_id=pa.id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory'),
+           ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,
+           pa.official_purchase_date + 28
+         ) < (NOW() AT TIME ZONE 'America/Mexico_City')::date
+         AND ($1::int IS NULL OR pa.owner_admin_id=$1)
+       RETURNING pa.id, pa.platform, pa.account_email`, [ownerId]
     );
     await recordAdminAudit(client, req, { action:'quarantine_expiration_check', entityType:'platform_account', summary:`${result.rowCount} cuentas movidas a cuarentena`, metadata:{ count:result.rowCount } });
     await client.query('COMMIT');
@@ -12087,12 +12195,17 @@ app.get("/api/admin/accounts/quarantine", authMiddleware, adminMiddleware, async
   try {
     const ownerId = getOwnerScopeFromRequest(req);
     const result = await pool.query(
-      `SELECT id, platform, account_email, account_password, profile_name, profile_pin,
-              (official_purchase_date + INTERVAL '35 days' - CURRENT_TIMESTAMP) AS dias_restantes
-       FROM platform_accounts
-       WHERE status='recovery_pending'
-         AND ($1::int IS NULL OR owner_admin_id=$1)
-       ORDER BY expires_at DESC`, [ownerId]
+      `SELECT pa.id, pa.platform, pa.account_email, pa.account_password, pa.profile_name, pa.profile_pin,
+              COALESCE(warranty.purchase_date,pa.official_purchase_date) AS official_purchase_date,
+              COALESCE(warranty.expires_at,((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,pa.official_purchase_date+28) AS expires_at,
+              (COALESCE(warranty.expires_at,((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,pa.official_purchase_date+28) - (NOW() AT TIME ZONE 'America/Mexico_City')::date) AS dias_restantes,
+              ma.expiration_date AS mother_expiration_date
+       FROM platform_accounts pa
+       LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
+       LEFT JOIN LATERAL (SELECT opa.purchase_date,opa.expires_at FROM order_platform_accounts opa WHERE opa.platform_account_id=pa.id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory' ORDER BY opa.purchase_date DESC NULLS LAST,opa.id DESC LIMIT 1) warranty ON TRUE
+       WHERE pa.status='recovery_pending'
+         AND ($1::int IS NULL OR pa.owner_admin_id=$1)
+       ORDER BY COALESCE(warranty.expires_at,pa.expires_at::date) DESC`, [ownerId]
     );
     res.json(result.rows);
   } catch (err) {

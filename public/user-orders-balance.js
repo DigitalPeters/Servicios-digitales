@@ -562,6 +562,8 @@ function parseCurrentAccountsFromOrder(order) {
       delivered_at: order?.current_delivered_at || null,
       expires_at: order?.current_expires_at || null,
       official_purchase_date: order?.current_official_purchase_date || null,
+      purchase_date: order?.current_purchase_date || null,
+      warranty_expires_at: order?.current_warranty_expiration_date || null,
       mother_account_id: order?.current_mother_account_id || null,
       access_url: order?.current_access_url || ''
     });
@@ -580,7 +582,8 @@ function getCurrentAccountFromOrder(order, accountId = 0) {
 
 function formatCurrentAccountDate(value) {
   if (!value) return '-';
-  const date = new Date(value);
+  const raw=String(value).slice(0,10);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(`${raw}T12:00:00`) : new Date(value);
   return Number.isNaN(date.getTime()) ? '-' : date.toLocaleDateString('es-MX');
 }
 
@@ -594,7 +597,7 @@ function renderCurrentOrderAccounts(order) {
       <p style="margin:4px 0"><b>Correo:</b> ${safeText(account.account_email || '-')}</p>
       <p style="margin:4px 0"><b>Contraseña:</b> ${safeText(account.account_password || '-')}</p>
       <p style="margin:4px 0"><b>Perfil:</b> ${safeText(account.profile_name || 'No aplica')} &nbsp; <b>PIN:</b> ${safeText(account.profile_pin || 'No aplica')}</p>
-      <p style="margin:4px 0"><b>Compra original:</b> ${safeText(formatCurrentAccountDate(account.official_purchase_date || order?.created_at))} &nbsp; <b>Vence:</b> ${safeText(formatCurrentAccountDate(account.expires_at))}</p>
+      <p style="margin:4px 0"><b>Compra original:</b> ${safeText(formatCurrentAccountDate(account.purchase_date || account.official_purchase_date || order?.created_at))} &nbsp; <b>Vence:</b> ${safeText(formatCurrentAccountDate(account.warranty_expires_at || account.expires_at))}</p>
       <p style="margin:4px 0"><b>Última entrega/reemplazo:</b> ${safeText(formatCurrentAccountDate(account.delivered_at))}</p>
       ${account.access_url ? `<p style="margin:4px 0"><b>URL:</b> ${safeText(account.access_url)}</p>` : ''}
       <button class="copy-account-btn danger-btn" type="button" onclick="reportDeliveredAccount(${Number(order?.id || 0)}, ${Number(account.id)})">⚠ Reportar falla de este perfil</button>
