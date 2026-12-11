@@ -8617,13 +8617,22 @@ app.get("/api/admin/master/operations", authMiddleware, adminMiddleware, mainAdm
                   FROM platform_accounts pa
                   LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
                   LEFT JOIN latest_mothers lm ON lm.id=ma.id AND lm.owner_scope=COALESCE(pa.owner_admin_id,0)
-                  WHERE (pa.owner_admin_id IS NULL OR pa.owner_admin_id=0) AND pa.status='recovery_pending'
-                    AND ((pa.mother_account_id IS NOT NULL AND lm.id=pa.mother_account_id)
-                      OR (pa.mother_account_id IS NULL AND NOT EXISTS (
-                        SELECT 1 FROM mother_accounts old_ma
-                        WHERE COALESCE(old_ma.owner_admin_id,0)=COALESCE(pa.owner_admin_id,0)
-                          AND lower(regexp_replace(trim(COALESCE(old_ma.account_email,'')), '\\s+', '', 'g'))=lower(regexp_replace(trim(COALESCE(pa.account_email,'')), '\\s+', '', 'g'))
-                      )))`),
+                  WHERE (pa.owner_admin_id IS NULL OR pa.owner_admin_id=0)
+                    AND pa.status='recovery_pending'
+                    AND pa.mother_account_id IS NOT NULL
+                    AND lm.id=pa.mother_account_id
+                    AND ma.status='active'
+                    AND ma.expiration_date IS NOT NULL
+                    AND ma.expiration_date > ${localToday}
+                    AND EXISTS (
+                      SELECT 1 FROM account_reports ar
+                      WHERE ar.reported_account_id=pa.id
+                        AND ar.replacement_account_id IS NOT NULL
+                        AND ar.replacement_account_id > 0
+                        AND ar.resolution_type='reemplazo'
+                        AND ar.status='reemplazo'
+                        AND COALESCE(ar.owner_admin_id,0)=COALESCE(pa.owner_admin_id,0)
+                    )`),
       pool.query(renewalCountSql),
       pool.query(`SELECT COUNT(*)::int AS total
                   FROM mother_accounts
@@ -12278,19 +12287,23 @@ app.get("/api/admin/accounts/quarantine", authMiddleware, adminMiddleware, async
        LEFT JOIN LATERAL (SELECT opa.purchase_date,opa.expires_at FROM order_platform_accounts opa WHERE opa.platform_account_id=pa.id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory' ORDER BY opa.purchase_date DESC NULLS LAST,opa.id DESC LIMIT 1) warranty ON TRUE
        WHERE pa.status='recovery_pending'
          AND (($1::int IS NULL AND COALESCE(pa.owner_admin_id,0)=0) OR pa.owner_admin_id=$1)
-         AND (
-           (pa.mother_account_id IS NOT NULL AND lm.id=pa.mother_account_id)
-           OR (
-             pa.mother_account_id IS NULL
-             AND NOT EXISTS (
-               SELECT 1 FROM mother_accounts old_ma
-               WHERE COALESCE(old_ma.owner_admin_id,0)=COALESCE(pa.owner_admin_id,0)
-                 AND lower(regexp_replace(trim(COALESCE(old_ma.account_email,'')), '\\s+', '', 'g'))
-                     = lower(regexp_replace(trim(COALESCE(pa.account_email,'')), '\\s+', '', 'g'))
-             )
-           )
+         -- Solo perfiles originales que realmente fueron reemplazados.
+         AND EXISTS (
+           SELECT 1 FROM account_reports ar
+           WHERE ar.reported_account_id=pa.id
+             AND ar.replacement_account_id IS NOT NULL
+             AND ar.replacement_account_id > 0
+             AND ar.resolution_type='reemplazo'
+             AND ar.status='reemplazo'
+             AND COALESCE(ar.owner_admin_id,0)=COALESCE(pa.owner_admin_id,0)
          )
-       ORDER BY COALESCE(warranty.expires_at,pa.expires_at::date) DESC, pa.id DESC`, [ownerId]
+         -- Solo la cuenta madre más reciente del correo y con vigencia futura.
+         AND pa.mother_account_id IS NOT NULL
+         AND lm.id=pa.mother_account_id
+         AND ma.status='active'
+         AND ma.expiration_date IS NOT NULL
+         AND ma.expiration_date > (NOW() AT TIME ZONE 'America/Mexico_City')::date
+       ORDER BY ma.expiration_date ASC, COALESCE(warranty.expires_at,pa.expires_at::date) DESC, pa.id DESC`, [ownerId]
     );
     res.json(result.rows);
   } catch (err) {
