@@ -75,6 +75,7 @@ function getStatusText(status) {
   return ({
     accion_en_espera: 'Acción en espera',
     en_proceso: 'En proceso',
+    pre_alta: 'Pre-alta',
     exito: 'Éxito',
     rechazado: 'Rechazado'
   }[status] || status);

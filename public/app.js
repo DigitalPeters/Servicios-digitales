@@ -1394,7 +1394,7 @@ let __autoRefreshTimer = null;
 function isManualPendingOrder(order){
   const type = String(order?.product_type || '').toLowerCase();
   const status = String(order?.status || '').toLowerCase();
-  return type === 'manual' && ['accion_en_espera','en_proceso','pendiente'].includes(status);
+  return type === 'manual' && ['accion_en_espera','en_proceso','pre_alta','pendiente'].includes(status);
 }
 
 function ensureManualPendingCard(){
@@ -1816,8 +1816,15 @@ async function submitAdminOwnPurchaseReport(ev){
   }
 }
 
+function isImssAltaOrderFinal(order){
+  const label=[order?.product_name,order?.product_category,order?.product_name_snapshot,order?.product_category_snapshot]
+    .filter(Boolean).join(' ').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+  return label.includes('imss') && label.includes('alta');
+}
+
 function renderAdminOrderCompactFinal(o){
   const od=parseJsonObject(o.order_data);
+  const imssAlta=isImssAltaOrderFinal(o);
   const isDirect=Boolean(o.admin_quick_sale);
   const directCustomerName=isDirect ? (od._cliente_final_nombre || 'Cliente final') : o.customer_name;
   const directCustomerEmail=isDirect ? (od._cliente_final_email || '') : o.customer_email;
@@ -1844,7 +1851,7 @@ function renderAdminOrderCompactFinal(o){
       ${typeof renderWarrantyNotice === 'function' ? renderWarrantyNotice(o) : ''}
       ${renderOrderData(od, o.id)}
       <label class="field-label">Estado</label>
-      <select id="status-${o.id}"><option value="accion_en_espera" ${o.status==='accion_en_espera'?'selected':''}>Acción en espera</option><option value="en_proceso" ${o.status==='en_proceso'?'selected':''}>En proceso</option><option value="exito" ${o.status==='exito'?'selected':''}>Éxito</option><option value="rechazado" ${o.status==='rechazado'?'selected':''}>Rechazado</option></select>
+      <select id="status-${o.id}">${imssAlta?`${o.status==='accion_en_espera'?`<option value="accion_en_espera" selected>Acción en espera (estado anterior)</option>`:''}${o.status==='rechazado'?`<option value="rechazado" selected>Rechazado (estado anterior)</option>`:''}<option value="en_proceso" ${o.status==='en_proceso'?'selected':''}>En proceso · datos enviados al proveedor</option><option value="pre_alta" ${o.status==='pre_alta'?'selected':''}>Pre-alta · recibida del proveedor</option><option value="exito" ${o.status==='exito'?'selected':''}>Éxito · alta concluida</option>`:`<option value="accion_en_espera" ${o.status==='accion_en_espera'?'selected':''}>Acción en espera</option><option value="en_proceso" ${o.status==='en_proceso'?'selected':''}>En proceso</option><option value="exito" ${o.status==='exito'?'selected':''}>Éxito</option><option value="rechazado" ${o.status==='rechazado'?'selected':''}>Rechazado</option>`}</select>
       <label class="field-label">Respuesta para el cliente</label>
       <textarea id="response-${o.id}">${safeText(o.admin_response||'')}</textarea>
       ${renderManualDeliveryFormFinal(o)}

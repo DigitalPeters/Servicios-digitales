@@ -414,7 +414,7 @@
         if(traceHtml)sections.push(traceHtml);
       }
       if(d.users?.length)sections.push(searchGroup('Usuarios',d.users.map(x=>({icon:'👤',title:x.name||x.email,sub:`${x.email} · saldo $${money(x.balance)}`,action:`openMasterUser360(${Number(x.id)})`}))));
-      if(d.orders?.length)sections.push(searchGroup('Pedidos',d.orders.map(x=>{let od={};try{od=typeof x.order_data==='string'?JSON.parse(x.order_data||'{}'):(x.order_data||{});}catch(_){}const buyer=od._cliente_final_nombre?`Cliente final: ${od._cliente_final_nombre}`:(x.user_name||x.user_email||'');return {icon:'▤',title:`Pedido #${x.id} · ${x.product_name}`,sub:`${buyer} · $${money(x.amount)} · ${x.status}`,action:`openMasterManualDeliveryOrder(${Number(x.id)}, true)`};})));
+      if(d.orders?.length)sections.push(searchGroup('Pedidos',d.orders.map(x=>{let od={};try{od=typeof x.order_data==='string'?JSON.parse(x.order_data||'{}'):(x.order_data||{});}catch(_){}const buyer=od._cliente_final_nombre?`Cliente final: ${od._cliente_final_nombre}`:(x.user_name||x.user_email||'');return {icon:'▤',title:`Pedido #${x.id} · ${x.product_name}`,sub:`${buyer} · $${money(x.amount)} · ${x.status}`,action:`openMasterAdminOrder(${Number(x.id)})`};})));
       if(d.accounts?.length && !(isEmail && choices.length>1))sections.push(searchGroup('Inventario',d.accounts.map(x=>({icon:'🔐',title:`${x.product_name||x.platform} · ${x.account_email}`,sub:`${x.profile_name||'Sin perfil'} · ${x.status}`,action:`masterOpenAdminTarget('adminPlatformAccountsPanel')`}))));
       if(d.products?.length)sections.push(searchGroup('Productos',d.products.map(x=>({icon:'📦',title:x.name,sub:`${x.category||''} · venta $${money(x.price)} · costo $${money(x.cost_price)}`,action:`masterOpenAdminTarget('adminProductsPanel')`}))));
       if(d.reports?.length && !(isEmail && choices.length>1))sections.push(searchGroup('Reportes',d.reports.map(x=>({icon:'⚠️',title:`Reporte #${x.id} · ${x.issue_type}`,sub:`${x.user_name||x.user_email||''} · ${x.status}`,action:`masterOpenAdminTarget('adminAccountReportsPanel')`}))));
@@ -464,6 +464,25 @@
     }catch(e){if(typeof showMessage==='function')showMessage(e.message||'No se pudo abrir el pedido','error');}
   }
   window.openMasterManualDeliveryOrder=openMasterManualDeliveryOrder;
+
+  async function openMasterAdminOrder(orderId){
+    try{
+      const row=await api(`/api/admin/orders/${Number(orderId)}`);
+      closeModal('masterGlobalSearchModal');
+      closeModal('masterManualDeliveriesModal');
+      if(typeof showSection==='function')showSection('admin');
+      if(typeof loadProducts==='function' && (!Array.isArray(window.allProducts)||!window.allProducts.length)){try{await loadProducts();}catch(_){}}
+      adminOrders=[row];
+      const box=document.getElementById('adminOrdersList');
+      if(box && typeof renderAdminOrderCompactFinal==='function'){
+        box.innerHTML=renderAdminOrderCompactFinal(row);
+        const item=document.getElementById(`admin-order-compact-${Number(row.id)}`);item?.classList.add('open');
+        const details=item?.querySelector('.compact-details');if(details)details.style.display='block';
+      }
+      setTimeout(()=>document.getElementById('adminOrdersPanel')?.scrollIntoView({behavior:'auto',block:'start'}),80);
+    }catch(e){if(typeof showMessage==='function')showMessage(e.message||'No se pudo abrir el pedido','error');}
+  }
+  window.openMasterAdminOrder=openMasterAdminOrder;
 
   function ensureUser360Modal(){addModal('masterUser360Modal','Ficha 360° del usuario','<div id="masterUser360Body"><div class="small-text">Cargando…</div></div>');}
   async function openMasterUser360(userId){

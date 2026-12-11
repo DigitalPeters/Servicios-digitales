@@ -288,7 +288,7 @@ async function sendAdminResponseEmail({ type, id, customerName, customerEmail, s
 
 Ya hay una respuesta de Servicios Digitales Peters sobre tu ${safeType} #${id}.
 
-${productName ? `Producto: ${productName}\n` : ""}${amount !== undefined && amount !== null ? `Monto: $${Number(amount || 0).toFixed(2)}\n` : ""}${status ? `Estado: ${status}\n` : ""}
+${productName ? `Producto: ${productName}\n` : ""}${amount !== undefined && amount !== null ? `Monto: $${Number(amount || 0).toFixed(2)}\n` : ""}${status ? `Estado: ${status === "pre_alta" ? "Pre-alta" : status === "en_proceso" ? "En proceso" : status === "exito" ? "Éxito" : status}\n` : ""}
 Respuesta del administrador:
 
 ${cleanResponse}
@@ -7637,6 +7637,8 @@ app.get("/api/admin/orders", authMiddleware, adminMiddleware, async (req, res) =
         orders.charged,
         orders.refunded,
         orders.created_at,
+        orders.product_name_snapshot,
+        orders.product_category_snapshot,
         orders.assigned_platform_account_id,
         orders.admin_quick_sale,
         orders.payment_source,
@@ -7678,7 +7680,7 @@ app.get('/api/admin/master/manual-deliveries', authMiddleware, adminMiddleware, 
     const limit=Math.min(200,Math.max(1,Number(req.query.limit||100)));
     const result=await pool.query(`
       SELECT o.id,o.user_id,o.product_id,o.amount,o.order_data,o.status,o.admin_response,o.delivered_account_data,
-             o.charged,o.refunded,o.created_at,o.payment_source,o.admin_quick_sale,
+             o.charged,o.refunded,o.created_at,o.product_name_snapshot,o.product_category_snapshot,o.payment_source,o.admin_quick_sale,
              u.name AS customer_name,u.email AS customer_email,COALESCE(u.is_subadmin,false) AS customer_is_distributor,
              du.name AS distributor_name,du.email AS distributor_email,
              p.name AS product_name,p.category AS product_category,p.charge_mode,p.product_type,
@@ -7692,7 +7694,7 @@ app.get('/api/admin/master/manual-deliveries', authMiddleware, adminMiddleware, 
       LEFT JOIN users du ON du.id=u.owner_user_id AND COALESCE(du.is_subadmin,false)=true
       JOIN products p ON p.id=o.product_id
       WHERE (($1::int IS NULL AND (o.owner_admin_id IS NULL OR o.owner_admin_id=0)) OR o.owner_admin_id=$1)
-        AND ($3::boolean=true OR o.status IN ('accion_en_espera','en_proceso','pendiente'))
+        AND ($3::boolean=true OR o.status IN ('accion_en_espera','en_proceso','pre_alta','pendiente'))
         AND ($2::int=0 OR o.id=$2)
       ORDER BY
         CASE WHEN lower(COALESCE(p.product_type,'')) LIKE '%manual%' THEN 0 ELSE 1 END,
@@ -8072,7 +8074,7 @@ app.get('/api/admin/master/users/:userId/overview', authMiddleware, adminMiddlew
     const [orderStats, orders, reports, balanceRequests, ledger] = await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS orders,
                          COUNT(*) FILTER (WHERE o.status='exito')::int AS successful_orders,
-                         COUNT(*) FILTER (WHERE o.status IN ('accion_en_espera','en_proceso'))::int AS pending_orders,
+                         COUNT(*) FILTER (WHERE o.status IN ('accion_en_espera','en_proceso','pre_alta'))::int AS pending_orders,
                          COALESCE(SUM(o.amount) FILTER (WHERE o.status='exito'),0)::numeric AS revenue,
                          COALESCE(SUM(COALESCE(NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0)) FILTER (WHERE o.status='exito'),0)::numeric AS cost
                   FROM orders o LEFT JOIN products p ON p.id=o.product_id
@@ -8599,12 +8601,29 @@ app.get("/api/admin/master/operations", authMiddleware, adminMiddleware, mainAdm
                          ),0)::numeric AS gross_profit
                   FROM todays o
                   LEFT JOIN costs c ON c.id=o.id`),
-      pool.query(`SELECT COUNT(*)::int AS total FROM orders WHERE ${ownScope} AND status IN ('accion_en_espera','en_proceso','pendiente')`),
-      pool.query(`SELECT COUNT(*)::int AS total FROM orders o JOIN products p ON p.id=o.product_id WHERE (o.owner_admin_id IS NULL OR o.owner_admin_id=0) AND o.status IN ('accion_en_espera','en_proceso','pendiente') AND lower(COALESCE(p.product_type,'')) LIKE '%manual%'`),
+      pool.query(`SELECT COUNT(*)::int AS total FROM orders WHERE ${ownScope} AND status IN ('accion_en_espera','en_proceso','pre_alta','pendiente')`),
+      pool.query(`SELECT COUNT(*)::int AS total FROM orders o JOIN products p ON p.id=o.product_id WHERE (o.owner_admin_id IS NULL OR o.owner_admin_id=0) AND o.status IN ('accion_en_espera','en_proceso','pre_alta','pendiente') AND lower(COALESCE(p.product_type,'')) LIKE '%manual%'`),
       pool.query(`SELECT COUNT(*)::int AS total FROM account_reports ar WHERE ((${ownScope}) OR (ar.direct_customer_report = TRUE AND EXISTS (SELECT 1 FROM orders odr WHERE odr.id=ar.order_id AND odr.admin_quick_sale=TRUE AND (odr.owner_admin_id IS NULL OR odr.owner_admin_id=0)))) AND ar.status='pendiente'`),
       pool.query(`SELECT COUNT(*)::int AS total, COALESCE(SUM(amount),0)::numeric AS amount FROM balance_requests WHERE ${ownScope} AND status='pendiente'`),
       pool.query(`SELECT COUNT(*)::int AS available FROM platform_accounts WHERE ${ownScope} AND status IN ('available','disponible')`),
-      pool.query(`SELECT COUNT(*)::int AS total FROM platform_accounts WHERE ${ownScope} AND status='recovery_pending'`),
+      pool.query(`WITH latest_mothers AS (
+                    SELECT DISTINCT ON (COALESCE(ma.owner_admin_id,0), lower(regexp_replace(trim(COALESCE(ma.account_email,'')), '\\s+', '', 'g')))
+                           ma.id, COALESCE(ma.owner_admin_id,0) AS owner_scope
+                    FROM mother_accounts ma
+                    WHERE NULLIF(trim(COALESCE(ma.account_email,'')),'') IS NOT NULL
+                    ORDER BY COALESCE(ma.owner_admin_id,0), lower(regexp_replace(trim(COALESCE(ma.account_email,'')), '\\s+', '', 'g')), ma.created_at DESC NULLS LAST, ma.id DESC
+                  )
+                  SELECT COUNT(*)::int AS total
+                  FROM platform_accounts pa
+                  LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
+                  LEFT JOIN latest_mothers lm ON lm.id=ma.id AND lm.owner_scope=COALESCE(pa.owner_admin_id,0)
+                  WHERE (pa.owner_admin_id IS NULL OR pa.owner_admin_id=0) AND pa.status='recovery_pending'
+                    AND ((pa.mother_account_id IS NOT NULL AND lm.id=pa.mother_account_id)
+                      OR (pa.mother_account_id IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM mother_accounts old_ma
+                        WHERE COALESCE(old_ma.owner_admin_id,0)=COALESCE(pa.owner_admin_id,0)
+                          AND lower(regexp_replace(trim(COALESCE(old_ma.account_email,'')), '\\s+', '', 'g'))=lower(regexp_replace(trim(COALESCE(pa.account_email,'')), '\\s+', '', 'g'))
+                      )))`),
       pool.query(renewalCountSql),
       pool.query(`SELECT COUNT(*)::int AS total
                   FROM mother_accounts
@@ -8628,7 +8647,7 @@ app.get("/api/admin/master/operations", authMiddleware, adminMiddleware, mainAdm
                   LIMIT 8`),
       pool.query(`SELECT o.id, o.created_at, o.status, o.amount, COALESCE(NULLIF(o.product_name_snapshot,''),p.name,'Pedido') AS title, u.name AS user_name, u.email AS user_email
                   FROM orders o LEFT JOIN products p ON p.id=o.product_id LEFT JOIN users u ON u.id=o.user_id
-                  WHERE (o.owner_admin_id IS NULL OR o.owner_admin_id=0) AND o.status IN ('accion_en_espera','en_proceso','pendiente')
+                  WHERE (o.owner_admin_id IS NULL OR o.owner_admin_id=0) AND o.status IN ('accion_en_espera','en_proceso','pre_alta','pendiente')
                   ORDER BY o.created_at ASC LIMIT 5`),
       pool.query(`SELECT ar.id, ar.created_at, ar.issue_type, ar.email, u.name AS user_name, u.email AS user_email
                   FROM account_reports ar LEFT JOIN users u ON u.id=ar.user_id
@@ -8966,6 +8985,33 @@ app.delete("/api/admin/mini-banners/:id", authMiddleware, adminMiddleware, async
   }
 });
 
+// ADMIN: ABRIR UN PEDIDO DIRECTAMENTE DESDE LOS RESULTADOS DE BÚSQUEDA.
+app.get("/api/admin/orders/:orderId", authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const orderId = Number(req.params.orderId || 0);
+    if (!Number.isInteger(orderId) || orderId <= 0) return res.status(400).json({ error: "Número de pedido inválido." });
+    const ownerId = req.isPanelAdmin ? Number(req.user.id) : null;
+    const result = await pool.query(
+      `SELECT orders.*, users.name AS customer_name, users.email AS customer_email,
+              products.name AS product_name, products.category AS product_category,
+              products.charge_mode, products.product_type
+       FROM orders
+       JOIN users ON users.id = orders.user_id
+       LEFT JOIN products ON products.id = orders.product_id
+       WHERE orders.id = $1
+         AND (($2::int IS NULL AND (orders.owner_admin_id IS NULL OR orders.owner_admin_id = 0))
+              OR orders.owner_admin_id = $2)
+       LIMIT 1`,
+      [orderId, ownerId]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: "Pedido no encontrado dentro de tu panel." });
+    res.json(summarizeOrderRowsForList(result.rows)[0]);
+  } catch (err) {
+    console.error("Error abriendo pedido directo:", err.message);
+    res.status(500).json({ error: "No se pudo abrir el pedido." });
+  }
+});
+
 // ADMIN: ACTUALIZAR PEDIDO
 app.patch("/api/admin/orders/:orderId/status", authMiddleware, adminMiddleware, async (req, res) => {
   const client = await pool.connect();
@@ -8974,7 +9020,7 @@ app.patch("/api/admin/orders/:orderId/status", authMiddleware, adminMiddleware, 
     const orderId = req.params.orderId;
     const { status, response_message, refund_if_rejected, manual_account } = req.body;
 
-    const validStatuses = ["accion_en_espera", "en_proceso", "exito", "rechazado"];
+    const validStatuses = ["accion_en_espera", "en_proceso", "pre_alta", "exito", "rechazado"];
 
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ error: "Estado inválido" });
@@ -8986,6 +9032,7 @@ app.patch("/api/admin/orders/:orderId/status", authMiddleware, adminMiddleware, 
       `SELECT
         orders.*,
         products.name AS product_name,
+        products.category AS product_category,
         products.charge_mode AS charge_mode,
         products.product_type AS product_type
        FROM orders
@@ -9001,6 +9048,18 @@ app.patch("/api/admin/orders/:orderId/status", authMiddleware, adminMiddleware, 
     if (!order) {
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "Pedido no encontrado" });
+    }
+
+    // La etapa PRE-ALTA es exclusiva del trámite de Altas IMSS.
+    // No cambia cobros ni marca el trámite como concluido.
+    const imssAltaLabel = normalizeFieldName([
+      order.product_name, order.product_category,
+      order.product_name_snapshot, order.product_category_snapshot
+    ].filter(Boolean).join(' '));
+    const isImssAltaOrder = imssAltaLabel.includes('imss') && imssAltaLabel.includes('alta');
+    if (status === 'pre_alta' && !isImssAltaOrder) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "El estado Pre-alta solo está disponible para el trámite de Altas IMSS." });
     }
 
     const userResult = await client.query(
@@ -12195,17 +12254,43 @@ app.get("/api/admin/accounts/quarantine", authMiddleware, adminMiddleware, async
   try {
     const ownerId = getOwnerScopeFromRequest(req);
     const result = await pool.query(
-      `SELECT pa.id, pa.platform, pa.account_email, pa.account_password, pa.profile_name, pa.profile_pin,
+      `WITH latest_mothers AS (
+         SELECT DISTINCT ON (
+           COALESCE(ma.owner_admin_id,0),
+           lower(regexp_replace(trim(COALESCE(ma.account_email,'')), '\\s+', '', 'g'))
+         ) ma.id, COALESCE(ma.owner_admin_id,0) AS owner_scope,
+           lower(regexp_replace(trim(COALESCE(ma.account_email,'')), '\\s+', '', 'g')) AS normalized_email
+         FROM mother_accounts ma
+         WHERE NULLIF(trim(COALESCE(ma.account_email,'')),'') IS NOT NULL
+         ORDER BY COALESCE(ma.owner_admin_id,0),
+           lower(regexp_replace(trim(COALESCE(ma.account_email,'')), '\\s+', '', 'g')),
+           ma.created_at DESC NULLS LAST, ma.id DESC
+       )
+       SELECT pa.id, pa.platform, pa.account_email, pa.account_password, pa.profile_name, pa.profile_pin,
+              pa.mother_account_id,
               COALESCE(warranty.purchase_date,pa.official_purchase_date) AS official_purchase_date,
               COALESCE(warranty.expires_at,((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,pa.official_purchase_date+28) AS expires_at,
               (COALESCE(warranty.expires_at,((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date,pa.official_purchase_date+28) - (NOW() AT TIME ZONE 'America/Mexico_City')::date) AS dias_restantes,
               ma.expiration_date AS mother_expiration_date
        FROM platform_accounts pa
        LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
+       LEFT JOIN latest_mothers lm ON lm.id=ma.id AND lm.owner_scope=COALESCE(pa.owner_admin_id,0)
        LEFT JOIN LATERAL (SELECT opa.purchase_date,opa.expires_at FROM order_platform_accounts opa WHERE opa.platform_account_id=pa.id AND COALESCE(opa.relation_type,'purchase') <> 'returned_inventory' ORDER BY opa.purchase_date DESC NULLS LAST,opa.id DESC LIMIT 1) warranty ON TRUE
        WHERE pa.status='recovery_pending'
-         AND ($1::int IS NULL OR pa.owner_admin_id=$1)
-       ORDER BY COALESCE(warranty.expires_at,pa.expires_at::date) DESC`, [ownerId]
+         AND (($1::int IS NULL AND COALESCE(pa.owner_admin_id,0)=0) OR pa.owner_admin_id=$1)
+         AND (
+           (pa.mother_account_id IS NOT NULL AND lm.id=pa.mother_account_id)
+           OR (
+             pa.mother_account_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM mother_accounts old_ma
+               WHERE COALESCE(old_ma.owner_admin_id,0)=COALESCE(pa.owner_admin_id,0)
+                 AND lower(regexp_replace(trim(COALESCE(old_ma.account_email,'')), '\\s+', '', 'g'))
+                     = lower(regexp_replace(trim(COALESCE(pa.account_email,'')), '\\s+', '', 'g'))
+             )
+           )
+         )
+       ORDER BY COALESCE(warranty.expires_at,pa.expires_at::date) DESC, pa.id DESC`, [ownerId]
     );
     res.json(result.rows);
   } catch (err) {
