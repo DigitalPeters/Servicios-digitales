@@ -2374,6 +2374,46 @@ function formatFechaMX(fecha) {
   });
 }
 
+// Recupera la fecha que realmente se informó al cliente en la primera entrega.
+// En combos, limita la búsqueda al bloque de la cuenta cuyo correo coincide.
+function parseOriginalDeliveryDateFromMessage(message, accountEmail = "") {
+  const raw = String(message || "");
+  if (!raw.trim()) return null;
+
+  const normalizedEmail = String(accountEmail || "").trim().toLowerCase();
+  const lowerRaw = raw.toLowerCase();
+  const emailIndex = normalizedEmail ? lowerRaw.indexOf(normalizedEmail) : -1;
+
+  let section = raw;
+  if (emailIndex >= 0) {
+    const separator = "━━━━━━━━";
+    const start = raw.lastIndexOf(separator, emailIndex);
+    const end = raw.indexOf(separator, emailIndex);
+    section = raw.slice(start >= 0 ? start : 0, end >= 0 ? end : raw.length);
+  }
+
+  const datePattern = /fecha(?:\s+original\s+de\s+compra|\s+de\s+entrega)\s*:\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4})/ig;
+  const matches = [...section.matchAll(datePattern)];
+  if (!matches.length) return null;
+
+  const selected = matches.find(match => /fecha\s+original\s+de\s+compra/i.test(match[0])) || matches[0];
+  const day = Number(selected[1]);
+  const month = Number(selected[2]);
+  let year = Number(selected[3]);
+  if (year < 100) year += 2000;
+  const date = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function addServiceDaysToDate(value, days = 28) {
+  if (!value) return null;
+  const date = normalizeServiceDate(value);
+  if (!date || Number.isNaN(date.getTime())) return null;
+  date.setUTCDate(date.getUTCDate() + Number(days || 0));
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+}
+
 function isPdfOrCourseProduct(productName = "", productCategory = "", productType = "", assignedAccount = null) {
   const combined = `${String(productName || "")} ${String(productCategory || "")} ${String(productType || "")}`.toLowerCase();
   const hasPdfOrCourseWord = /(pdf|curso|ebook|manual|guia|guía)/i.test(combined);
@@ -6995,6 +7035,7 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
     const reportResult = await client.query(
       `${ORDER_ACCOUNT_LINKS_CTE}
        SELECT ar.*, o.amount, o.product_id, o.created_at AS order_created_at,
+              o.delivered_account_data AS original_delivered_account_data,
               o.owner_admin_id AS order_owner_admin_id,
               p.name AS product_name, p.category AS product_category,
               p.owner_admin_id AS product_owner_admin_id,
@@ -7038,10 +7079,34 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
       return res.status(400).json({ error: "No se pudo identificar el perfil exacto reportado dentro de este pedido" });
     }
 
-    // La garantía nunca se reinicia al reemplazar. Todos los reemplazos usan
-    // la fecha original del pedido y vencen exactamente 28 días después.
-    const warrantyPurchaseDate = report.linked_purchase_date || report.reported_official_purchase_date || report.warranty_purchase_date || report.order_created_at;
-    const warrantyExpirationDate = report.linked_expires_at || report.reported_expires_at || report.warranty_expiration_date;
+    // La garantía nunca se reinicia al reemplazar. Primero recuperamos la fecha
+    // que quedó escrita en el mensaje de la entrega original (por correo/perfil);
+    // después usamos las fechas históricas estructuradas como respaldo.
+    const deliveryMessagePurchaseDate = parseOriginalDeliveryDateFromMessage(
+      report.original_delivered_account_data,
+      report.account_email
+    );
+    const warrantyPurchaseDate = deliveryMessagePurchaseDate
+      || report.linked_purchase_date
+      || report.reported_official_purchase_date
+      || report.warranty_purchase_date
+      || report.order_created_at;
+    // Streaming siempre vence 28 días naturales después de la compra original.
+    const warrantyExpirationDate = addServiceDaysToDate(warrantyPurchaseDate, 28)
+      || report.linked_expires_at
+      || report.reported_expires_at
+      || report.warranty_expiration_date;
+    if (deliveryMessagePurchaseDate) {
+      // Repara la relación original para que trazabilidad y futuros reemplazos
+      // lean las mismas fechas exactas sin borrar ni alterar el historial del pedido.
+      await client.query(
+        `UPDATE order_platform_accounts
+         SET purchase_date = $3::date, expires_at = $4::date
+         WHERE order_id = $1 AND platform_account_id = $2
+           AND COALESCE(relation_type,'purchase') <> 'returned_inventory'`,
+        [report.order_id, resolvedReportedAccountId, warrantyPurchaseDate, warrantyExpirationDate]
+      );
+    }
     const expirationForMessage = warrantyExpirationDate ? normalizeServiceDate(warrantyExpirationDate) : null;
     const now = new Date();
     const msPerDay = 24 * 60 * 60 * 1000;

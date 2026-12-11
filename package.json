@@ -1,7 +1,7 @@
 {
   "name": "servicios-digitales",
-  "version": "1.9.1",
-  "description": "Servicios Digitales Peters · Master estable V1.9",
+  "version": "1.9.3",
+  "description": "Servicios Digitales Peters · Corrección de garantía original en reemplazos V1.9.3",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
