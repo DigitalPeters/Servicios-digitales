@@ -4065,7 +4065,7 @@ app.get("/api/my-renewals", authMiddleware, async (req, res) => {
         o.created_at AS original_purchase_date,
         u.name AS seller_name,
         u.email AS seller_email,
-        ((pa.expires_at::date) - ((NOW() AT TIME ZONE 'America/Mexico_City')::date))::int AS days_remaining
+        ((((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date) - ((NOW() AT TIME ZONE 'America/Mexico_City')::date))::int AS days_remaining
       FROM platform_accounts pa
       JOIN orders o ON o.id = pa.assigned_order_id
       JOIN products p ON p.id = o.product_id
@@ -4076,6 +4076,7 @@ app.get("/api/my-renewals", authMiddleware, async (req, res) => {
         AND COALESCE(o.refunded,0) = 0
         AND COALESCE(p.renewable,0) = 1
         AND pa.expires_at IS NOT NULL
+        AND ((pa.expires_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date >= (NOW() AT TIME ZONE 'America/Mexico_City')::date
         AND (
           (p.owner_admin_id IS NULL AND (pa.owner_admin_id IS NULL OR pa.owner_admin_id = 0))
           OR p.owner_admin_id = pa.owner_admin_id
@@ -4098,7 +4099,7 @@ app.get("/api/my-renewals", authMiddleware, async (req, res) => {
         renewal_price: Number(effectivePrice || 0),
         renewal_days: renewalDays,
         days_remaining: daysRemaining,
-        can_renew: daysRemaining >= 1 && Number(effectivePrice || 0) > 0
+        can_renew: daysRemaining >= 0 && Number(effectivePrice || 0) > 0
       });
     }
 
@@ -4171,13 +4172,13 @@ app.post("/api/my-renewals/:accountId", authMiddleware, async (req, res) => {
     }
 
     const dateCheck = await client.query(
-      `SELECT ($1::date - (NOW() AT TIME ZONE 'America/Mexico_City')::date)::int AS days_remaining`,
+      `SELECT (((($1::timestamp AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date) - (NOW() AT TIME ZONE 'America/Mexico_City')::date)::int AS days_remaining`,
       [account.expires_at]
     );
     const daysRemaining = Number(dateCheck.rows[0]?.days_remaining ?? -1);
-    if (daysRemaining < 1) {
+    if (daysRemaining < 0) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'La renovación debe realizarse al menos 1 día antes del vencimiento. Esta cuenta ya venció o vence hoy.' });
+      return res.status(400).json({ error: 'Esta cuenta ya venció. Solo puedes renovarla hasta el mismo día de vencimiento.' });
     }
 
     const debit = await client.query(

@@ -4019,12 +4019,12 @@ async function loadMyRenewals(){
     const count=document.getElementById('actionRenewalsCount');
     if(count) count.textContent=rows.length ? `${rows.length} cuenta${rows.length===1?'':'s'} disponible${rows.length===1?'':'s'}` : 'Sin cuentas renovables';
     if(!rows.length){
-      list.innerHTML='<div style="padding:18px;text-align:center;border:1px dashed #cbd5e1;border-radius:12px;"><b>📭 No tienes cuentas disponibles para renovar.</b><p class="small-text">Solo aparecen cuentas de productos que el administrador habilitó para renovación.</p></div>';
+      list.innerHTML='<div style="padding:18px;text-align:center;border:1px dashed #cbd5e1;border-radius:12px;"><b>📭 No tienes cuentas disponibles para renovar.</b><p class="small-text">Aparecen las cuentas renovables desde un día antes y durante el día de vencimiento. Después de esa fecha dejan de mostrarse.</p></div>';
       return;
     }
     list.innerHTML=rows.map(acc=>{
       const days=Number(acc.days_remaining ?? 0);
-      const canRenew=acc.can_renew===true && days>=1;
+      const canRenew=acc.can_renew===true && days>=0;
       const expires=String(acc.expires_at||'').slice(0,10);
       const expText=expires ? new Date(`${expires}T12:00:00`).toLocaleDateString('es-MX',{year:'numeric',month:'short',day:'numeric'}) : 'Sin fecha';
       const status=days===0?'VENCE HOY':days<0?'VENCIDA':days===1?'Vence mañana':`Vence en ${days} días`;

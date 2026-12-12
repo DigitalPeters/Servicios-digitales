@@ -1,7 +1,7 @@
 {
   "name": "servicios-digitales",
-  "version": "1.9.4",
-  "description": "Servicios Digitales Peters · Renovaciones de vendedores con cobro, historial y notificación V1.9.4",
+  "version": "1.9.5",
+  "description": "Servicios Digitales Peters · Renovaciones hasta el día de vencimiento e inclusión de reemplazos V1.9.5",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
