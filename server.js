@@ -1629,6 +1629,25 @@ async function initDatabase() {
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_balance_ledger_user_created ON balance_ledger(user_id, created_at DESC)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_balance_ledger_owner_created ON balance_ledger(COALESCE(owner_admin_id,0), created_at DESC)`);
 
+  // Renovaciones efectuadas por vendedores: historial y respaldo contable propio.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS platform_account_renewals (
+      id BIGSERIAL PRIMARY KEY,
+      platform_account_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      owner_admin_id INTEGER,
+      product_id INTEGER,
+      order_id INTEGER,
+      amount NUMERIC NOT NULL DEFAULT 0,
+      renewal_days INTEGER NOT NULL DEFAULT 30,
+      previous_expires_at TIMESTAMP NOT NULL,
+      new_expires_at TIMESTAMP NOT NULL,
+      created_at TIMESTAMP DEFAULT NOW()
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_platform_account_renewals_user_created ON platform_account_renewals(user_id, created_at DESC)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_platform_account_renewals_account_created ON platform_account_renewals(platform_account_id, created_at DESC)`);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS admin_audit_log (
       id BIGSERIAL PRIMARY KEY,
@@ -4021,6 +4040,10 @@ app.get("/api/my-renewals", authMiddleware, async (req, res) => {
       return res.json([]);
     }
 
+    // La asignación vigente en platform_accounts es la fuente de propiedad.
+    // No exigimos que orders.user_id coincida: hay cuentas reasignadas/reemplazadas
+    // cuya relación original conserva el comprador anterior aunque el perfil
+    // actualmente esté asignado al vendedor autenticado.
     const result = await pool.query(`
       SELECT
         pa.id AS account_id,
@@ -4034,39 +4057,54 @@ app.get("/api/my-renewals", authMiddleware, async (req, res) => {
         pa.delivered_at,
         p.id AS product_id,
         p.name AS product_name,
+        p.price AS product_price,
+        p.cost_price,
+        p.owner_admin_id AS product_owner_admin_id,
         p.renewable,
         p.renewal_days,
-        o.created_at AS original_purchase_date
+        o.created_at AS original_purchase_date,
+        u.name AS seller_name,
+        u.email AS seller_email,
+        ((pa.expires_at::date) - ((NOW() AT TIME ZONE 'America/Mexico_City')::date))::int AS days_remaining
       FROM platform_accounts pa
       JOIN orders o ON o.id = pa.assigned_order_id
       JOIN products p ON p.id = o.product_id
+      JOIN users u ON u.id = pa.assigned_user_id
       WHERE pa.assigned_user_id = $1
-        AND pa.status = 'delivered'
-        AND o.user_id = $1
+        AND lower(trim(COALESCE(pa.status,''))) = 'delivered'
         AND o.status = 'exito'
         AND COALESCE(o.refunded,0) = 0
         AND COALESCE(p.renewable,0) = 1
         AND pa.expires_at IS NOT NULL
+        AND (
+          (p.owner_admin_id IS NULL AND (pa.owner_admin_id IS NULL OR pa.owner_admin_id = 0))
+          OR p.owner_admin_id = pa.owner_admin_id
+        )
       ORDER BY pa.expires_at ASC, pa.id ASC
     `, [req.user.id]);
 
     const rows = [];
     for (const row of result.rows) {
-      const product = { id: row.product_id, price: 0 };
-      const priceResult = await pool.query(`SELECT id, price, cost_price, owner_admin_id FROM products WHERE id = $1 LIMIT 1`, [row.product_id]);
-      if (!priceResult.rows[0]) continue;
-      const effectivePrice = await getEffectiveProductPrice(pool, req.user, priceResult.rows[0]);
-      const renewalDays = Math.max(1, Number(row.renewal_days || 30));
-      const expires = new Date(row.expires_at);
-      const now = new Date();
-      const msRemaining = expires.getTime() - now.getTime();
-      const daysRemaining = Math.floor(msRemaining / 86400000);
-      rows.push({ ...row, renewal_price: Number(effectivePrice || 0), renewal_days: renewalDays, days_remaining: daysRemaining });
+      const effectivePrice = await getEffectiveProductPrice(pool, req.user, {
+        id: row.product_id,
+        price: row.product_price,
+        cost_price: row.cost_price,
+        owner_admin_id: row.product_owner_admin_id
+      });
+      const renewalDays = Math.max(1, Math.floor(Number(row.renewal_days || 30)));
+      const daysRemaining = Number(row.days_remaining ?? -1);
+      rows.push({
+        ...row,
+        renewal_price: Number(effectivePrice || 0),
+        renewal_days: renewalDays,
+        days_remaining: daysRemaining,
+        can_renew: daysRemaining >= 1 && Number(effectivePrice || 0) > 0
+      });
     }
 
     res.json(rows);
   } catch (err) {
-    console.error('Error cargando renovaciones del usuario:', err.message);
+    console.error('Error cargando renovaciones del usuario:', err);
     res.status(500).json({ error: 'Error cargando renovaciones' });
   }
 });
@@ -4074,16 +4112,19 @@ app.get("/api/my-renewals", authMiddleware, async (req, res) => {
 // VENDEDOR/DISTRIBUIDOR: RENOVAR UNA CUENTA PROPIA
 app.post("/api/my-renewals/:accountId", authMiddleware, async (req, res) => {
   const client = await pool.connect();
+  let renewalEmailData = null;
   try {
     const accountId = Number(req.params.accountId || 0);
-    if (!accountId) return res.status(400).json({ error: 'Cuenta inválida' });
+    if (!Number.isSafeInteger(accountId) || accountId <= 0) {
+      return res.status(400).json({ error: 'Cuenta inválida' });
+    }
 
     await client.query('BEGIN');
-
     const result = await client.query(`
-      SELECT pa.*, o.id AS original_order_id, o.user_id AS order_user_id,
+      SELECT pa.*, o.id AS original_order_id, o.user_id AS original_order_user_id,
              p.id AS product_id, p.name AS product_name, p.price, p.cost_price,
              p.owner_admin_id AS product_owner_admin_id, p.renewable, p.renewal_days,
+             u.id AS seller_id, u.name AS seller_name, u.email AS seller_email,
              u.balance, u.owner_user_id, u.role
       FROM platform_accounts pa
       JOIN orders o ON o.id = pa.assigned_order_id
@@ -4091,10 +4132,13 @@ app.post("/api/my-renewals/:accountId", authMiddleware, async (req, res) => {
       JOIN users u ON u.id = pa.assigned_user_id
       WHERE pa.id = $1
         AND pa.assigned_user_id = $2
-        AND o.user_id = $2
-        AND pa.status = 'delivered'
+        AND lower(trim(COALESCE(pa.status,''))) = 'delivered'
         AND o.status = 'exito'
         AND COALESCE(o.refunded,0) = 0
+        AND (
+          (p.owner_admin_id IS NULL AND (pa.owner_admin_id IS NULL OR pa.owner_admin_id = 0))
+          OR p.owner_admin_id = pa.owner_admin_id
+        )
       FOR UPDATE OF pa, u
       LIMIT 1
     `, [accountId, req.user.id]);
@@ -4102,69 +4146,169 @@ app.post("/api/my-renewals/:accountId", authMiddleware, async (req, res) => {
     const account = result.rows[0];
     if (!account) {
       await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'La cuenta no existe, ya no está asignada a ti o ya no puede renovarse.' });
+      return res.status(404).json({ error: 'No encontramos esta cuenta asignada a tu usuario. Actualiza tus renovaciones o contacta al administrador.' });
     }
-
     if (!(account.renewable === true || account.renewable === 1 || account.renewable === '1')) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Este producto no está habilitado para renovaciones.' });
+      return res.status(400).json({ error: 'El administrador no habilitó renovaciones para este producto.' });
     }
-
     if (!account.expires_at) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Esta cuenta no tiene una fecha de vencimiento registrada.' });
     }
 
     const renewalDays = Math.max(1, Math.floor(Number(account.renewal_days || 30)));
-    const effectivePrice = await getEffectiveProductPrice(client, req.user, account);
-    const price = Math.max(0, Number(effectivePrice || 0));
-    const balance = Number(account.balance || 0);
+    const effectivePrice = await getEffectiveProductPrice(client, req.user, {
+      id: account.product_id,
+      price: account.price,
+      cost_price: account.cost_price,
+      owner_admin_id: account.product_owner_admin_id
+    });
+    const price = Number(effectivePrice || 0);
+    if (!Number.isFinite(price) || price <= 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'El precio de renovación no está configurado. Solicita al administrador que revise el precio de este producto.' });
+    }
 
-    // Mínimo 1 día antes: si vence hoy o ya venció, no se permite.
-    const localDayCheck = await client.query(`SELECT ((($1::timestamp AT TIME ZONE 'America/Mexico_City')::date) - ((NOW() AT TIME ZONE 'America/Mexico_City')::date))::int AS days_remaining`, [account.expires_at]);
-    const daysRemaining = Number(localDayCheck.rows[0]?.days_remaining ?? -1);
+    const dateCheck = await client.query(
+      `SELECT ($1::date - (NOW() AT TIME ZONE 'America/Mexico_City')::date)::int AS days_remaining`,
+      [account.expires_at]
+    );
+    const daysRemaining = Number(dateCheck.rows[0]?.days_remaining ?? -1);
     if (daysRemaining < 1) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'La renovación debe realizarse como mínimo 1 día antes del vencimiento para evitar cortes.' });
+      return res.status(400).json({ error: 'La renovación debe realizarse al menos 1 día antes del vencimiento. Esta cuenta ya venció o vence hoy.' });
     }
 
-    if (balance < price) {
+    const debit = await client.query(
+      `UPDATE users
+       SET balance = COALESCE(balance,0) - $1
+       WHERE id = $2 AND COALESCE(balance,0) >= $1
+       RETURNING balance`,
+      [price, req.user.id]
+    );
+    if (!debit.rows[0]) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: `Saldo insuficiente. Tu saldo es $${balance.toFixed(2)} y la renovación cuesta $${price.toFixed(2)}.` });
+      const currentBalance = Number(account.balance || 0);
+      return res.status(400).json({ error: `Saldo insuficiente. Tu saldo es $${currentBalance.toFixed(2)} y la renovación cuesta $${price.toFixed(2)}.` });
     }
+    const balanceAfter = Number(debit.rows[0].balance || 0);
+    const balanceBefore = balanceAfter + price;
 
     const newExpirationResult = await client.query(
       `SELECT ($1::timestamp + ($2::int * INTERVAL '1 day')) AS new_expiration`,
       [account.expires_at, renewalDays]
     );
     const newExpiration = newExpirationResult.rows[0]?.new_expiration;
-
-    await client.query(`UPDATE users SET balance = balance - $1 WHERE id = $2`, [price, req.user.id]);
-    const balanceAfter = balance - price;
+    if (!newExpiration) throw new Error('No fue posible calcular la nueva fecha de vencimiento.');
 
     await client.query(`UPDATE platform_accounts SET expires_at = $1 WHERE id = $2`, [newExpiration, accountId]);
+    // Mantener alineada la relación activa del pedido; no se altera el resto del historial.
+    await client.query(
+      `UPDATE order_platform_accounts
+       SET expires_at = $1
+       WHERE order_id = $2 AND platform_account_id = $3
+         AND COALESCE(relation_type,'purchase') <> 'returned_inventory'`,
+      [newExpiration, account.assigned_order_id, accountId]
+    );
 
-    await recordBalanceLedger(client, {
-      userId: req.user.id,
-      ownerAdminId: viewerOwnerAdminIdForRequest(req),
-      actorUserId: req.user.id,
-      movementType: 'renovacion',
-      amount: -price,
-      balanceBefore: balance,
-      balanceAfter,
-      referenceType: 'renewal',
-      referenceId: accountId,
-      note: `Renovación de ${account.product_name || account.platform || 'cuenta'} · pedido original #${account.original_order_id} · ${renewalDays} días`
-    });
+    const ownerAdminId = account.product_owner_admin_id ? Number(account.product_owner_admin_id) : null;
+    await client.query(
+      `INSERT INTO balance_ledger
+       (user_id, owner_admin_id, actor_user_id, movement_type, amount, balance_before, balance_after, reference_type, reference_id, note, created_at)
+       VALUES ($1,$2,$1,'renovacion',$3,$4,$5,'renewal',$6,$7,NOW())`,
+      [req.user.id, ownerAdminId, -price, balanceBefore, balanceAfter, String(accountId),
+       `Renovación de ${account.product_name || account.platform || 'cuenta'} · pedido original #${account.original_order_id} · ${renewalDays} días`]
+    );
+
+    await client.query(
+      `INSERT INTO platform_account_renewals
+       (platform_account_id, user_id, owner_admin_id, product_id, order_id, amount, renewal_days, previous_expires_at, new_expires_at, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())`,
+      [accountId, req.user.id, ownerAdminId, account.product_id, account.original_order_id,
+       price, renewalDays, account.expires_at, newExpiration]
+    );
+
+    renewalEmailData = {
+      accountId,
+      sellerId: Number(req.user.id),
+      sellerName: account.seller_name || 'Vendedor',
+      sellerEmail: account.seller_email || '',
+      productName: account.product_name || account.product_name || account.platform || 'Streaming',
+      platform: account.platform || '',
+      accountEmail: account.account_email || '',
+      profileName: account.profile_name || '',
+      profilePin: account.profile_pin || '',
+      orderId: Number(account.original_order_id || 0),
+      amount: price,
+      renewalDays,
+      previousExpiration: account.expires_at,
+      newExpiration,
+      balanceAfter
+    };
 
     await client.query('COMMIT');
-    res.json({ message: `Renovación realizada correctamente por ${renewalDays} días.`, account_id: accountId, renewal_days: renewalDays, renewal_price: price, previous_expiration: account.expires_at, new_expiration: newExpiration, balance_after: balanceAfter });
+
+    // El aviso se envía después del COMMIT: un fallo de correo nunca revierte
+    // ni duplica un cobro ya aplicado.
+    let notificationSent = false;
+    try {
+      const ownerInfo = await getOwnerAndNotificationForUser(req.user.id, pool);
+      const notifyTo = ownerInfo.notificationEmail || getMailConfig().notifyTo;
+      if (notifyTo) {
+        const fmt = value => value ? new Date(value).toLocaleDateString('es-MX', { timeZone: 'America/Mexico_City', day: '2-digit', month: '2-digit', year: 'numeric' }) : 'Sin fecha';
+        const emailText = `Se realizó una renovación desde el panel de vendedor.\n\nVendedor: ${renewalEmailData.sellerName}\nCorreo del vendedor: ${renewalEmailData.sellerEmail}\nID vendedor: ${renewalEmailData.sellerId}\nProducto: ${renewalEmailData.productName}\nCuenta: ${renewalEmailData.accountEmail}\nPerfil: ${renewalEmailData.profileName || 'Sin perfil'} ${renewalEmailData.profilePin ? `· PIN ${renewalEmailData.profilePin}` : ''}\nCuenta inventario: #${renewalEmailData.accountId}\nPedido original: #${renewalEmailData.orderId}\nImporte descontado: $${renewalEmailData.amount.toFixed(2)}\nDuración agregada: ${renewalEmailData.renewalDays} días\nVencimiento anterior: ${fmt(renewalEmailData.previousExpiration)}\nNuevo vencimiento: ${fmt(renewalEmailData.newExpiration)}\nSaldo restante del vendedor: $${renewalEmailData.balanceAfter.toFixed(2)}\n`;
+        notificationSent = await sendDirectUserEmail({
+          to: notifyTo,
+          subject: `Renovación realizada por vendedor · ${renewalEmailData.productName} · Cuenta #${renewalEmailData.accountId}`,
+          text: emailText
+        });
+      } else {
+        console.log('[RENOVACIONES] No se envió aviso: no hay correo de notificación configurado para el panel ni NOTIFY_EMAIL.');
+      }
+    } catch (mailErr) {
+      console.error('[RENOVACIONES] La renovación quedó registrada, pero falló el aviso por correo:', mailErr.message);
+    }
+
+    return res.json({
+      message: `Renovación realizada correctamente por ${renewalDays} días. Se descontaron $${price.toFixed(2)} de tu saldo.`,
+      account_id: accountId,
+      renewal_days: renewalDays,
+      renewal_price: price,
+      previous_expiration: account.expires_at,
+      new_expiration: newExpiration,
+      balance_after: balanceAfter,
+      notification_sent: notificationSent
+    });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
-    console.error('Error renovando cuenta:', err.message);
-    res.status(500).json({ error: 'Error realizando la renovación' });
+    console.error('Error renovando cuenta:', err);
+    return res.status(500).json({ error: 'Error realizando la renovación. No se aplicó el cobro si la operación no se confirmó.' });
   } finally {
     client.release();
+  }
+});
+
+// Historial de renovaciones efectuadas por el vendedor autenticado.
+app.get("/api/my-renewals/history", authMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT r.id, r.platform_account_id AS account_id, r.order_id, r.amount,
+              r.renewal_days, r.previous_expires_at, r.new_expires_at, r.created_at,
+              COALESCE(p.name, pa.product_name, pa.platform, 'Streaming') AS product_name,
+              pa.account_email, pa.platform, pa.profile_name
+       FROM platform_account_renewals r
+       LEFT JOIN platform_accounts pa ON pa.id = r.platform_account_id
+       LEFT JOIN products p ON p.id = r.product_id
+       WHERE r.user_id = $1
+       ORDER BY r.created_at DESC
+       LIMIT 100`,
+      [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error('[RENOVACIONES] Error consultando historial:', err.message);
+    res.status(500).json({ error: 'No se pudo cargar el historial de renovaciones.' });
   }
 });
 

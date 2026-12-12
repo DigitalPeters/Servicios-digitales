@@ -4024,7 +4024,7 @@ async function loadMyRenewals(){
     }
     list.innerHTML=rows.map(acc=>{
       const days=Number(acc.days_remaining ?? 0);
-      const canRenew=days>=1;
+      const canRenew=acc.can_renew===true && days>=1;
       const expires=String(acc.expires_at||'').slice(0,10);
       const expText=expires ? new Date(`${expires}T12:00:00`).toLocaleDateString('es-MX',{year:'numeric',month:'short',day:'numeric'}) : 'Sin fecha';
       const status=days===0?'VENCE HOY':days<0?'VENCIDA':days===1?'Vence mañana':`Vence en ${days} días`;
@@ -4039,7 +4039,7 @@ async function renewMyAccount(accountId){
   try{
     if(!confirm('¿Confirmas la renovación de esta cuenta? El costo se descontará de tu saldo y se agregarán los días configurados por el administrador.')) return;
     const data=await api(`/api/my-renewals/${Number(accountId)}`,{method:'POST',body:JSON.stringify({})});
-    showMessage(data.message||'Renovación realizada correctamente');
+    showMessage((data.message||'Renovación realizada correctamente') + (data.notification_sent===false?' El correo de aviso no pudo enviarse; revisa la configuración de notificaciones.':''), data.notification_sent===false?'error':'success');
     if(typeof loadApp==='function') await loadApp();
     await loadMyRenewals();
   }catch(e){ showMessage(e.message||'No se pudo renovar la cuenta','error'); }

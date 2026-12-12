@@ -1,7 +1,7 @@
 {
   "name": "servicios-digitales",
-  "version": "1.9.3",
-  "description": "Servicios Digitales Peters · Corrección de garantía original en reemplazos V1.9.3",
+  "version": "1.9.4",
+  "description": "Servicios Digitales Peters · Renovaciones de vendedores con cobro, historial y notificación V1.9.4",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
