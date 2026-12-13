@@ -1,7 +1,7 @@
 {
   "name": "servicios-digitales",
-  "version": "1.9.5",
-  "description": "Servicios Digitales Peters · Renovaciones hasta el día de vencimiento e inclusión de reemplazos V1.9.5",
+  "version": "1.9.6",
+  "description": "Servicios Digitales Peters · Garantías por duración de producto: NM = N x 28 días V1.9.6",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

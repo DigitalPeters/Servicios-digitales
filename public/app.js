@@ -815,12 +815,15 @@ function getWarrantyInfoFromOrder(o){
     start=new Date(year,month,day);
   }
   if(!start||isNaN(start.getTime()))return null;
-  const end=new Date(start);end.setDate(end.getDate()+28);
+  const productName=String(o.product_name||o.product_name_snapshot||'');
+  const durationMatch=productName.match(/(?:^|[^A-Z0-9])(\d{1,2})\s*M(?=$|[^A-Z0-9])/i);
+  const durationDays=Math.max(1,Math.min(120,durationMatch?Number(durationMatch[1]):1))*28;
+  const end=new Date(start);end.setDate(end.getDate()+durationDays);
   const today=new Date();
   const msDay=24*60*60*1000;
   const daysRemaining=Math.max(0,Math.ceil((end-today)/msDay));
-  const daysUsed=Math.min(28,Math.max(0,28-daysRemaining));
-  return {start,end,daysRemaining,daysUsed,active:daysRemaining>0};
+  const daysUsed=Math.min(durationDays,Math.max(0,durationDays-daysRemaining));
+  return {start,end,daysRemaining,daysUsed,durationDays,active:daysRemaining>0};
 }
 
 function shouldShowWarranty(o){

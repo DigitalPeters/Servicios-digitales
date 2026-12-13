@@ -528,19 +528,28 @@ async function linkOrderPlatformAccount(client, orderId, accountId, userId, rela
   const oid = Number(orderId || 0);
   const aid = Number(accountId || 0);
   if (!oid || !aid) return;
+
+  // La duración comercial se toma del nombre del producto del pedido: 6M = 6 x 28 días.
+  const orderProductResult = await client.query(
+    `SELECT COALESCE(NULLIF(o.product_name_snapshot,''), p.name, '') AS product_name,
+            ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date AS order_purchase_date
+     FROM orders o LEFT JOIN products p ON p.id=o.product_id WHERE o.id=$1 LIMIT 1`,
+    [oid]
+  );
+  const orderProductName = orderProductResult.rows[0]?.product_name || '';
+  const warrantyDays = getProductWarrantyDays(orderProductName);
+  const effectivePurchaseDate = purchaseDate || orderProductResult.rows[0]?.order_purchase_date || null;
+  const calculatedExpiration = expirationDate || (effectivePurchaseDate ? addServiceDaysToDate(effectivePurchaseDate, warrantyDays) : null);
+
   await client.query(
     `INSERT INTO order_platform_accounts(order_id, platform_account_id, user_id, relation_type, purchase_date, expires_at)
-     VALUES (
-       $1,$2,$3,$4,
-       COALESCE($5::date,(SELECT ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date FROM orders o WHERE o.id=$1)),
-       COALESCE($6::date, COALESCE($5::date,(SELECT ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date FROM orders o WHERE o.id=$1)) + 28)
-     )
+     VALUES ($1,$2,$3,$4,$5::date,$6::date)
      ON CONFLICT (order_id, platform_account_id)
      DO UPDATE SET user_id = COALESCE(order_platform_accounts.user_id, EXCLUDED.user_id),
                    relation_type = CASE WHEN order_platform_accounts.relation_type = 'replacement' THEN 'replacement' ELSE EXCLUDED.relation_type END,
                    purchase_date = COALESCE(order_platform_accounts.purchase_date, EXCLUDED.purchase_date),
                    expires_at = COALESCE(order_platform_accounts.expires_at, EXCLUDED.expires_at)`,
-    [oid, aid, userId ? Number(userId) : null, String(relationType || 'purchase'), purchaseDate || null, expirationDate || null]
+    [oid, aid, userId ? Number(userId) : null, String(relationType || 'purchase'), effectivePurchaseDate, calculatedExpiration]
   );
 }
 
@@ -2425,6 +2434,13 @@ function parseOriginalDeliveryDateFromMessage(message, accountEmail = "") {
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
+function getProductWarrantyDays(productName = '') {
+  // Solo reconoce un número seguido de M como duración en meses: Prime perfil 6M = 168 días.
+  const match = String(productName || '').match(/(?:^|[^A-Z0-9])(\d{1,2})\s*M(?=$|[^A-Z0-9])/i);
+  const months = match ? Number(match[1]) : 1;
+  return Math.max(1, Math.min(120, months)) * 28;
+}
+
 function addServiceDaysToDate(value, days = 28) {
   if (!value) return null;
   const date = normalizeServiceDate(value);
@@ -2485,7 +2501,7 @@ function buildDeliveredAccountData(assignedAccount, productName = "", productCat
   const fechaEntrega = originalDate ? normalizeServiceDate(originalDate) : new Date();
 
   const fechaVencimiento = new Date(fechaEntrega);
-  fechaVencimiento.setUTCDate(fechaVencimiento.getUTCDate() + 28);
+  fechaVencimiento.setUTCDate(fechaVencimiento.getUTCDate() + getProductWarrantyDays(productName));
 
   const isDigitalClean = isPdfOrCourseProduct(productName, productCategory, productType, assignedAccount);
 
@@ -2946,10 +2962,10 @@ async function getDistributorEarningsWallet(client, distributorId, movementLimit
   };
 }
 
-function buildComboDeliveredAccountData(accounts) {
+function buildComboDeliveredAccountData(accounts, productName = '') {
   const fechaEntrega = new Date();
   const fechaVencimiento = new Date(fechaEntrega);
-  fechaVencimiento.setUTCDate(fechaVencimiento.getUTCDate() + 28);
+  fechaVencimiento.setUTCDate(fechaVencimiento.getUTCDate() + getProductWarrantyDays(productName));
 
   const blocks = accounts.map(account => [
     `📌 Plataforma: ${String(account.platform || account.product_name || '').toUpperCase()}`,
@@ -2979,12 +2995,15 @@ function getValidExpirationDate(value, deliveryDate) {
   return calculated;
 }
 
-function buildCurrentAccountDeliveryBlock(account, fallbackDeliveryDate = null) {
+function buildCurrentAccountDeliveryBlock(account, fallbackDeliveryDate = null, productName = '') {
   const originalPurchaseDate = getValidDeliveryDate(
     account?.sale_purchase_date || account?.official_purchase_date,
     fallbackDeliveryDate || account?.delivered_at
   );
-  const expirationDate = getValidExpirationDate(account?.sale_expires_at || account?.expires_at, originalPurchaseDate);
+  const storedExpirationDate = account?.sale_expires_at || account?.expires_at;
+  const expirationDate = storedExpirationDate
+    ? getValidExpirationDate(storedExpirationDate, originalPurchaseDate)
+    : normalizeServiceDate(addServiceDaysToDate(originalPurchaseDate, getProductWarrantyDays(productName || account?.product_name || account?.platform)));
   const lines = [
     `📌 Plataforma: ${String(account?.platform || account?.product_name || '').toUpperCase()}`,
     `🆔 Cuenta entregada: ${Number(account?.id || 0) || ''}`,
@@ -3011,7 +3030,7 @@ function buildCurrentOrderDeliveredAccountData(order, accounts) {
       '🎬 Combo Streaming Entregado',
       '',
       currentAccounts
-        .map(account => buildCurrentAccountDeliveryBlock(account, order?.created_at))
+        .map(account => buildCurrentAccountDeliveryBlock(account, order?.created_at, order?.product_name))
         .join("\n\n━━━━━━━━━━━━━━\n\n")
     ].join("\n");
   }
@@ -3020,7 +3039,7 @@ function buildCurrentOrderDeliveredAccountData(order, accounts) {
   return [
     '🎬 Cuenta de Streaming Entregada',
     '',
-    buildCurrentAccountDeliveryBlock(account, order?.created_at),
+    buildCurrentAccountDeliveryBlock(account, order?.created_at, order?.product_name),
     '',
     '📌 Normas de uso:',
     '✅ No editar datos de acceso',
@@ -3748,7 +3767,7 @@ app.post("/api/buy/:productId", authMiddleware, async (req, res) => {
         assignedAccounts.push(account);
       }
 
-      const deliveredAccountData = buildComboDeliveredAccountData(assignedAccounts);
+      const deliveredAccountData = buildComboDeliveredAccountData(assignedAccounts, product.name || '');
       const charged = chargeMode === "on_purchase" ? 1 : 0;
 
       if (charged === 1) {
@@ -7236,8 +7255,8 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
       || report.reported_official_purchase_date
       || report.warranty_purchase_date
       || report.order_created_at;
-    // Streaming siempre vence 28 días naturales después de la compra original.
-    const warrantyExpirationDate = addServiceDaysToDate(warrantyPurchaseDate, 28)
+    // Los productos con sufijo NM conservan N x 28 días desde la compra original, incluso al reemplazar.
+    const warrantyExpirationDate = addServiceDaysToDate(warrantyPurchaseDate, getProductWarrantyDays(report.product_name))
       || report.linked_expires_at
       || report.reported_expires_at
       || report.warranty_expiration_date;
@@ -8119,7 +8138,7 @@ app.post('/api/admin/master/quick-sale', authMiddleware, adminMiddleware, async 
         if (!account) { await client.query('ROLLBACK'); return res.status(400).json({ error:`Falta inventario para ${item.name}` }); }
         assignedAccounts.push(account);
       }
-      deliveredAccountData = buildComboDeliveredAccountData(assignedAccounts);
+      deliveredAccountData = buildComboDeliveredAccountData(assignedAccounts, product.name || '');
       productCost = assignedAccounts.reduce((sum, account, idx) => sum + getPlatformAccountPurchaseCost(account, items[idx]?.cost_price), 0);
       status = 'exito';
     } else if (productType === 'streaming_auto' && autoDeliver) {
