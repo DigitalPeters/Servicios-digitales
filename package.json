@@ -1,7 +1,7 @@
 {
   "name": "servicios-digitales",
-  "version": "1.9.6",
-  "description": "Servicios Digitales Peters · Garantías por duración de producto: NM = N x 28 días V1.9.6",
+  "version": "1.9.7",
+  "description": "Servicios Digitales Peters · Corrección de flujo de reemplazo desde inventario V1.9.7",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

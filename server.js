@@ -7246,6 +7246,9 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
     // La garantía nunca se reinicia al reemplazar. Primero recuperamos la fecha
     // que quedó escrita en el mensaje de la entrega original (por correo/perfil);
     // después usamos las fechas históricas estructuradas como respaldo.
+    // Resolver el ID antes de cualquier consulta que pueda reparar el vínculo original.
+    // Evita ReferenceError por zona temporal muerta cuando sí se detecta la fecha en el mensaje.
+    const resolvedReportedAccountId = Number(report.resolved_reported_account_id || 0);
     const deliveryMessagePurchaseDate = parseOriginalDeliveryDateFromMessage(
       report.original_delivered_account_data,
       report.account_email
@@ -7281,7 +7284,6 @@ app.post("/api/admin/account-reports/:reportId/replace", authMiddleware, adminMi
     const ownerAdminId = report.resolved_owner_admin_id || null;
     const failedAccountOwnerAdminId = Number(report.reported_account_owner_admin_id || 0) || null;
     const failedAccountEmail = String(report.account_email || "").trim();
-    const resolvedReportedAccountId = Number(report.resolved_reported_account_id || 0);
     const replacementProductName = report.account_product_name || report.product_name || "";
     const replacementPlatform = report.platform || report.product_category || report.product_name || "";
     const validReplacementReasons = new Set(['mother_failure','profile_failure','customer_device','other']);
