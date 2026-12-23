@@ -2471,6 +2471,7 @@ function openSalesReportFinal(){
   showSection('admin');
   ensureAdvancedReportsPanelFinal();
   loadSalesReport(true).then(syncPanelAdminDashboardValuesFinal).catch(()=>{});
+  if(typeof loadSellerPerformanceReport === 'function') loadSellerPerformanceReport().catch(()=>{});
   runAfterNextPaint(()=>{
     const el=document.getElementById('adminSalesReportPanel');
     if(el) el.scrollIntoView({behavior:'smooth', block:'start'});

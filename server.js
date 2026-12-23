@@ -11383,6 +11383,69 @@ function getScopedReportsCondition() {
   return `($3::int IS NULL OR account_reports.owner_admin_id = $3 OR account_reports.user_id = $3 OR account_reports.user_id IN (SELECT id FROM users WHERE owner_user_id = $3))`;
 }
 
+// REPORTE AVANZADO DE RENDIMIENTO POR VENDEDOR
+app.get('/api/admin/seller-performance-report', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const from = String(req.query.from || '').trim();
+    const to = String(req.query.to || '').trim();
+    const userId = Number(req.query.user_id || 0) || null;
+    const bucket = ['day','month','year'].includes(String(req.query.bucket || 'day')) ? String(req.query.bucket || 'day') : 'day';
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    if (!dateRe.test(from) || !dateRe.test(to)) return res.status(400).json({error:'Selecciona una fecha inicial y final válidas.'});
+    if (from > to) return res.status(400).json({error:'La fecha inicial no puede ser posterior a la final.'});
+    const scopeOwnerId = getReportScopeOwnerId(req);
+    const params = [from, to, userId, scopeOwnerId];
+    const dateExpr = `((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date`;
+    const bucketExpr = bucket === 'year'
+      ? `to_char(date_trunc('year', ${dateExpr}), 'YYYY')`
+      : bucket === 'month'
+        ? `to_char(date_trunc('month', ${dateExpr}), 'YYYY-MM')`
+        : `to_char(${dateExpr}, 'YYYY-MM-DD')`;
+    const saleProductName = `COALESCE(NULLIF(o.product_name_snapshot,''),p.name,'Producto')`;
+    const inventoryCostJoin = `LEFT JOIN LATERAL (
+      SELECT COALESCE(SUM(${effectivePlatformAccountPurchaseCostSql('pa','ma')}),0)::numeric AS inventory_cost
+      FROM (SELECT DISTINCT pa0.id FROM platform_accounts pa0
+        WHERE (pa0.assigned_order_id=o.id OR pa0.id=o.assigned_platform_account_id OR pa0.id IN (SELECT arl.account_id FROM account_recovery_log arl WHERE arl.order_id=o.id))
+          AND lower(trim(COALESCE(NULLIF(pa0.product_name,''),NULLIF(pa0.platform,''),'')))=lower(trim(${saleProductName}))
+      ) picked JOIN platform_accounts pa ON pa.id=picked.id
+      LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
+    ) sale_inventory_cost ON TRUE`;
+    const costExpr = `COALESCE(NULLIF(sale_inventory_cost.inventory_cost,0),NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0)`;
+    const base = `FROM orders o JOIN users u ON u.id=o.user_id JOIN products p ON p.id=o.product_id
+      ${inventoryCostJoin}
+      WHERE o.status='exito' AND COALESCE(o.refunded,0)=0
+        AND ${dateExpr} BETWEEN $1::date AND $2::date
+        AND ($3::int IS NULL OR o.user_id=$3)
+        AND ($4::int IS NULL OR o.owner_admin_id=$4 OR o.user_id=$4 OR u.owner_user_id=$4)`;
+    const summary = await pool.query(`SELECT COUNT(*)::int AS total_orders,
+      COALESCE(SUM(GREATEST(COALESCE(o.quantity,1),1)),0)::int AS total_products,
+      COALESCE(SUM(o.amount),0)::numeric AS total_sales,
+      COALESCE(SUM(${costExpr}),0)::numeric AS total_cost,
+      COALESCE(SUM(o.amount-${costExpr}),0)::numeric AS total_profit
+      ${base}`, params);
+    const timeline = await pool.query(`SELECT ${bucketExpr} AS period,
+      COALESCE(SUM(GREATEST(COALESCE(o.quantity,1),1)),0)::int AS products,
+      COUNT(*)::int AS orders, COALESCE(SUM(o.amount),0)::numeric AS sales,
+      COALESCE(SUM(${costExpr}),0)::numeric AS cost,
+      COALESCE(SUM(o.amount-${costExpr}),0)::numeric AS profit
+      ${base} GROUP BY period ORDER BY period`, params);
+    const products = await pool.query(`SELECT ${saleProductName} AS product_name,
+      COALESCE(SUM(GREATEST(COALESCE(o.quantity,1),1)),0)::int AS units, COUNT(*)::int AS orders,
+      COALESCE(SUM(o.amount),0)::numeric AS sales,
+      COALESCE(SUM(${costExpr}),0)::numeric AS cost
+      ${base} GROUP BY 1 ORDER BY units DESC, sales DESC`, params);
+    const details = await pool.query(`SELECT o.id, ${saleProductName} AS product_name,
+      GREATEST(COALESCE(o.quantity,1),1)::int AS quantity, o.amount AS sales,
+      ${costExpr} AS cost,
+      to_char(${dateExpr},'DD/MM/YYYY') AS date_mx
+      ${base} ORDER BY o.created_at DESC LIMIT 500`, params);
+    res.json({from,to,bucket,user_id:userId,summary:summary.rows[0]||{},timeline:timeline.rows,products:products.rows,details:details.rows});
+  } catch (err) {
+    console.error('Error en rendimiento de vendedor:', err);
+    res.status(500).json({error:'No se pudo generar el reporte de rendimiento del vendedor.'});
+  }
+});
+
 // ADMIN: REPORTE DE VENTAS (fecha local México) - con costo y ganancia
 app.get("/api/admin/sales-report", authMiddleware, adminMiddleware, async (req, res) => {
   try {
@@ -11490,6 +11553,7 @@ app.get("/api/admin/sales-report", authMiddleware, adminMiddleware, async (req, 
          users.name AS customer_name,
          users.email AS customer_email,
          COUNT(orders.id)::int AS total_orders,
+         COALESCE(SUM(GREATEST(COALESCE(orders.quantity,1),1)),0)::int AS total_products,
          COALESCE(SUM(${adminSaleExpr}), 0)::numeric AS total_sales,
          COALESCE(SUM(${costExpr}), 0)::numeric AS total_cost,
          COALESCE(SUM(${adminSaleExpr} - ${costExpr}), 0)::numeric AS total_profit
@@ -11501,7 +11565,7 @@ app.get("/api/admin/sales-report", authMiddleware, adminMiddleware, async (req, 
          AND ${dateCondition}
          AND ${scopeCondition}
        GROUP BY users.id, users.name, users.email
-       ORDER BY total_profit DESC, total_sales DESC, total_orders DESC`,
+       ORDER BY total_products DESC, total_sales DESC, total_profit DESC`,
       params
     );
 

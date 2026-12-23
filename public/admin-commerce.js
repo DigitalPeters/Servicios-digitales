@@ -206,7 +206,7 @@ async function loadSalesReport(forceToday=false){
 
     const byUserBox=document.getElementById('salesByUserList');
     if(byUserBox){
-      byUserBox.innerHTML=byUser.length?`<div class="table-wrap"><table class="mini-table"><thead><tr><th>Usuario</th><th>Pedidos</th><th>Venta</th><th>Costo</th><th>Ganancia</th></tr></thead><tbody>${byUser.map(u=>`<tr><td><b>${safeText(u.customer_name||'Cliente')}</b><br><span class="small-text">${safeText(u.customer_email||'')}</span></td><td>${u.total_orders}</td><td>$${formatMoney(u.total_sales)}</td><td>$${formatMoney(u.total_cost)}</td><td><b>$${formatMoney(u.total_profit)}</b></td></tr>`).join('')}</tbody></table></div>`:'Sin ventas por usuario.';
+      byUserBox.innerHTML=byUser.length?`<div class="table-wrap"><table class="mini-table"><thead><tr><th>Usuario</th><th>Pedidos</th><th>Productos</th><th>Venta</th><th>Costo</th><th>Ganancia</th></tr></thead><tbody>${byUser.map(u=>`<tr><td><b>${safeText(u.customer_name||'Cliente')}</b><br><span class="small-text">${safeText(u.customer_email||'')}</span></td><td>${u.total_orders}</td><td><b>${Number(u.total_products||u.total_orders||0)}</b></td><td>$${formatMoney(u.total_sales)}</td><td>$${formatMoney(u.total_cost)}</td><td><b>$${formatMoney(u.total_profit)}</b></td></tr>`).join('')}</tbody></table></div>`:'Sin ventas por usuario.';
     }
 
     const byProductBox=document.getElementById('salesByProductList');
@@ -458,3 +458,62 @@ if(typeof document!=='undefined'){
     syncCreateProductStockControls();
   });
 }
+
+// Centro de rendimiento de vendedores: filtros y gráficas por rango de fechas.
+let sellerPerformanceUsersLoaded = false;
+async function loadSellerPerformanceUsers(){
+  if(sellerPerformanceUsersLoaded) return;
+  const select=document.getElementById('sellerPerformanceUser');
+  if(!select) return;
+  const users=await api('/api/admin/users');
+  const sellers=(Array.isArray(users)?users:[]).filter(u=>String(u.role||'').toLowerCase()==='user' && !(u.is_subadmin===true || u.is_subadmin===1 || u.is_subadmin==='true'));
+  select.innerHTML='<option value="">Todos los vendedores</option>'+sellers.map(u=>`<option value="${Number(u.id)}">${safeText(u.name||u.email||('Usuario '+u.id))} · ${safeText(u.email||'')}</option>`).join('');
+  sellerPerformanceUsersLoaded=true;
+}
+function setSellerPerformanceDefaultDates(){
+  const from=document.getElementById('sellerPerformanceFrom');
+  const to=document.getElementById('sellerPerformanceTo');
+  const now=new Date();
+  const today=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+  if(to && !to.value) to.value=today;
+  if(from && !from.value) from.value=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-01`;
+}
+async function loadSellerPerformanceReport(){
+  if(currentUser?.role!=='admin') return;
+  try{
+    await loadSellerPerformanceUsers();
+    setSellerPerformanceDefaultDates();
+    const from=document.getElementById('sellerPerformanceFrom')?.value;
+    const to=document.getElementById('sellerPerformanceTo')?.value;
+    const userId=document.getElementById('sellerPerformanceUser')?.value||'';
+    const bucket=document.getElementById('sellerPerformanceBucket')?.value||'day';
+    if(!from||!to) return;
+    const qs=new URLSearchParams({from,to,bucket}); if(userId) qs.set('user_id',userId);
+    const data=await api('/api/admin/seller-performance-report?'+qs.toString());
+    const summary=data.summary||{};
+    const put=(id,value)=>{const el=document.getElementById(id);if(el)el.textContent=value;};
+    put('sellerPerfUnits',Number(summary.total_products||0).toLocaleString('es-MX'));
+    put('sellerPerfSales',formatMoney(summary.total_sales||0));
+    put('sellerPerfCost',formatMoney(summary.total_cost||0));
+    put('sellerPerfProfit',formatMoney(summary.total_profit||0));
+    put('sellerPerfOrders',Number(summary.total_orders||0).toLocaleString('es-MX'));
+    const timeline=data.timeline||[];
+    const chart=document.getElementById('sellerPerformanceChart');
+    if(chart){
+      if(!timeline.length) chart.innerHTML='<div class="empty-chart">No hay ventas en el rango seleccionado.</div>';
+      else {
+        const maxUnits=Math.max(1,...timeline.map(x=>Number(x.products||0)));
+        const maxSales=Math.max(1,...timeline.map(x=>Number(x.sales||0)));
+        chart.innerHTML=`<div style="display:flex;gap:14px;flex-wrap:wrap;margin:8px 0 12px;font-size:12px"><span>🟦 Unidades</span><span>🟪 Importe vendido</span></div><div style="display:grid;gap:10px">${timeline.map(x=>{
+          const units=Number(x.products||0),sales=Number(x.sales||0);
+          return `<div style="display:grid;grid-template-columns:95px minmax(0,1fr);gap:8px;align-items:center"><b style="font-size:12px">${safeText(x.period)}</b><div style="display:grid;gap:4px"><div style="height:13px;background:#e8eef7;border-radius:8px;overflow:hidden"><div style="height:100%;width:${Math.max(units?2:0,units/maxUnits*100)}%;background:#2563eb;border-radius:8px"></div></div><div style="height:13px;background:#f0eafa;border-radius:8px;overflow:hidden"><div style="height:100%;width:${Math.max(sales?2:0,sales/maxSales*100)}%;background:#7c3aed;border-radius:8px"></div></div><small>${units} productos · $${formatMoney(sales)} · costo $${formatMoney(x.cost)} · ganancia $${formatMoney(x.profit)}</small></div></div>`;
+        }).join('')}</div>`;
+      }
+    }
+    const productsBox=document.getElementById('sellerPerformanceProducts');
+    if(productsBox){const rows=data.products||[];productsBox.innerHTML=rows.length?`<div class="table-wrap"><table class="mini-table"><thead><tr><th>Producto</th><th>Unidades</th><th>Venta</th><th>Costo</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${safeText(x.product_name)}</td><td>${Number(x.units||0)}</td><td>$${formatMoney(x.sales)}</td><td>$${formatMoney(x.cost)}</td></tr>`).join('')}</tbody></table></div>`:'Sin productos vendidos.';}
+    const detailsBox=document.getElementById('sellerPerformanceDetails');
+    if(detailsBox){const rows=data.details||[];detailsBox.innerHTML=rows.length?`<div class="table-wrap" style="max-height:360px;overflow:auto"><table class="mini-table"><thead><tr><th>Pedido</th><th>Fecha</th><th>Producto</th><th>Cant.</th><th>Venta</th></tr></thead><tbody>${rows.map(x=>`<tr><td>#${x.id}</td><td>${safeText(x.date_mx)}</td><td>${safeText(x.product_name)}</td><td>${x.quantity}</td><td>$${formatMoney(x.sales)}</td></tr>`).join('')}</tbody></table></div>`:'Sin ventas en el periodo.';}
+  }catch(e){console.warn('Error cargando rendimiento de vendedor',e);showMessage(e.message||'No se pudo cargar el rendimiento del vendedor','error');}
+}
+window.loadSellerPerformanceReport=loadSellerPerformanceReport;

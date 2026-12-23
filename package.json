@@ -1,7 +1,7 @@
 {
   "name": "servicios-digitales",
-  "version": "1.9.7",
-  "description": "Servicios Digitales Peters · Corrección de flujo de reemplazo desde inventario V1.9.7",
+  "version": "1.9.8",
+  "description": "Servicios Digitales Peters · Corrección de flujo de reemplazo desde inventario V1.9.8",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

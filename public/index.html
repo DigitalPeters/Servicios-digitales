@@ -805,6 +805,27 @@
             <div class="panel" style="box-shadow:none;border:1px solid var(--border);margin:0"><h2>Ventas por producto</h2><div id="salesByProductList">Sin ventas.</div></div>
           </div>
           <div class="panel" style="box-shadow:none;border:1px solid var(--border);margin-top:16px"><h2>Detalle de ventas</h2><div id="salesDetailsList">Sin ventas.</div></div>
+          <section id="sellerPerformanceModule" class="panel" style="margin-top:18px;border:1px solid var(--border);box-shadow:none">
+            <div class="panel-head"><div><h2>🏆 Rendimiento de vendedores</h2><p class="small-text">Selecciona un vendedor y consulta sus unidades, ventas, costos y resultados por periodo.</p></div><button class="outline-btn" style="width:auto" onclick="loadSellerPerformanceReport()">Actualizar</button></div>
+            <div class="tools" style="align-items:end;flex-wrap:wrap">
+              <label style="min-width:210px;flex:1">Vendedor<select id="sellerPerformanceUser" onchange="loadSellerPerformanceReport()"><option value="">Todos los vendedores</option></select></label>
+              <label>Desde<input id="sellerPerformanceFrom" type="date" onchange="loadSellerPerformanceReport()"></label>
+              <label>Hasta<input id="sellerPerformanceTo" type="date" onchange="loadSellerPerformanceReport()"></label>
+              <label>Ver por<select id="sellerPerformanceBucket" onchange="loadSellerPerformanceReport()"><option value="day">Día</option><option value="month">Mes</option><option value="year">Año</option></select></label>
+            </div>
+            <div class="grid-cards" style="margin-top:12px">
+              <div class="dash-card"><div class="dash-icon">📦</div><div><div class="dash-label">Productos vendidos</div><div class="dash-value" id="sellerPerfUnits">0</div></div></div>
+              <div class="dash-card"><div class="dash-icon">💵</div><div><div class="dash-label">Total vendido</div><div class="dash-value">$<span id="sellerPerfSales">0.00</span></div></div></div>
+              <div class="dash-card"><div class="dash-icon">💸</div><div><div class="dash-label">Costo total</div><div class="dash-value">$<span id="sellerPerfCost">0.00</span></div></div></div>
+              <div class="dash-card"><div class="dash-icon">📈</div><div><div class="dash-label">Ganancia estimada</div><div class="dash-value">$<span id="sellerPerfProfit">0.00</span></div></div></div>
+              <div class="dash-card"><div class="dash-icon">🧾</div><div><div class="dash-label">Pedidos exitosos</div><div class="dash-value" id="sellerPerfOrders">0</div></div></div>
+            </div>
+            <div class="panel" style="box-shadow:none;border:1px solid var(--border);margin-top:14px"><h3>📊 Evolución de ventas</h3><p class="small-text">Barras comparativas: unidades vendidas e importe de venta.</p><div id="sellerPerformanceChart"><div class="empty-chart">Selecciona un periodo para consultar.</div></div></div>
+            <div class="row" style="margin-top:14px">
+              <div class="panel" style="box-shadow:none;border:1px solid var(--border);margin:0"><h3>Productos más vendidos</h3><div id="sellerPerformanceProducts">Sin datos.</div></div>
+              <div class="panel" style="box-shadow:none;border:1px solid var(--border);margin:0"><h3>Historial de ventas</h3><div id="sellerPerformanceDetails">Sin datos.</div></div>
+            </div>
+          </section>
         </div>
 
 <div id="adminPlatformAccountsPanel" class="panel">
