@@ -1182,19 +1182,26 @@ function normalizeProductType(value) {
 }
 
 function getPlatformAccountPurchaseCost(account, fallbackCost = 0) {
-  // Un 0 heredado de inventario significa normalmente "costo no capturado".
-  // Priorizamos costos positivos reales y, si faltan, usamos el costo configurado
-  // en Productos. Solo conservamos 0 cuando tampoco existe un fallback positivo.
+  // V1.9.9: las cuentas importadas por Excel/CSV tienen costo individual
+  // autoritativo. Para ellas jamás se usa products.cost_price ni otro costo manual
+  // como respaldo, incluso cuando el valor importado sea 0 o venga vacío.
+  const source = String(account?.entry_source || '').trim().toLowerCase();
+  const isBulkInventory = source === 'bulk_csv' || source === 'bulk_inferred';
   const rawEffectivePrice = account?.effective_purchase_price;
-  const effectivePrice = rawEffectivePrice !== null && rawEffectivePrice !== undefined && String(rawEffectivePrice).trim() !== ""
+  const effectivePrice = rawEffectivePrice !== null && rawEffectivePrice !== undefined && String(rawEffectivePrice).trim() !== ''
     ? Number(rawEffectivePrice) : null;
-  if (Number.isFinite(effectivePrice) && effectivePrice > 0) return effectivePrice;
-
   const rawPurchasePrice = account?.purchase_price;
-  const purchasePrice = rawPurchasePrice !== null && rawPurchasePrice !== undefined && String(rawPurchasePrice).trim() !== ""
+  const purchasePrice = rawPurchasePrice !== null && rawPurchasePrice !== undefined && String(rawPurchasePrice).trim() !== ''
     ? Number(rawPurchasePrice) : null;
-  if (Number.isFinite(purchasePrice) && purchasePrice > 0) return purchasePrice;
 
+  if (isBulkInventory) {
+    if (Number.isFinite(effectivePrice) && effectivePrice >= 0) return effectivePrice;
+    if (Number.isFinite(purchasePrice) && purchasePrice >= 0) return purchasePrice;
+    return 0;
+  }
+
+  if (Number.isFinite(effectivePrice) && effectivePrice > 0) return effectivePrice;
+  if (Number.isFinite(purchasePrice) && purchasePrice > 0) return purchasePrice;
   const fallback = Number(fallbackCost);
   if (Number.isFinite(fallback) && fallback > 0) return fallback;
   if (Number.isFinite(effectivePrice)) return Math.max(0, effectivePrice);
@@ -1231,29 +1238,30 @@ function effectivePlatformAccountCostSql(accountAlias = 'pa', motherAlias = 'ma'
 // 3) costo de la cuenta madre como respaldo;
 // 4) cero. Nunca usa products.cost_price como costo real si existe inventario.
 function effectivePlatformAccountPurchaseCostSql(accountAlias = 'pa', motherAlias = 'ma') {
-  // FUENTE DE VERDAD DEL COSTO DE COMPRA:
-  // 1) El precio_compra que quedó registrado en la traza ACCOUNT_CREATED de la
-  //    carga de inventario. Esto protege el costo histórico frente a cambios
-  //    posteriores de la configuración de la cuenta madre/producto.
-  // 2) El purchase_price actual de la cuenta, para inventario nuevo que aún no
-  //    tenga traza histórica.
-  // 3) Costo unitario de la cuenta madre únicamente como respaldo para registros
-  //    legacy sin costo por unidad.
-  return `COALESCE(
-    NULLIF((
-      SELECT NULLIF(tr.metadata->>'purchase_price','')::numeric
-      FROM account_traceability tr
-      WHERE tr.platform_account_id = ${accountAlias}.id
-        AND tr.event_type = 'ACCOUNT_CREATED'
-        AND NULLIF(tr.metadata->>'purchase_price','') IS NOT NULL
-        AND NULLIF(tr.metadata->>'purchase_price','')::numeric > 0
-      ORDER BY tr.created_at ASC, tr.id ASC
-      LIMIT 1
-    ), 0),
-    NULLIF(${accountAlias}.purchase_price, 0),
-    ${effectiveMotherUnitCostSql(motherAlias)},
-    0
+  // V1.9.9: para inventario bulk_csv/bulk_inferred el precio individual de la
+  // fila importada es la fuente de verdad, incluido un 0. Nunca hereda el costo
+  // manual de products ni el costo genérico de la cuenta madre.
+  const bulkTracePrice = `(
+    SELECT NULLIF(tr.metadata->>'purchase_price','')::numeric
+    FROM account_traceability tr
+    WHERE tr.platform_account_id = ${accountAlias}.id
+      AND tr.event_type = 'ACCOUNT_CREATED'
+      AND NULLIF(tr.metadata->>'purchase_price','') IS NOT NULL
+    ORDER BY tr.created_at ASC, tr.id ASC
+    LIMIT 1
   )`;
+  return `CASE
+    WHEN lower(COALESCE(${accountAlias}.entry_source,'')) = 'bulk_csv'
+      THEN GREATEST(COALESCE(${accountAlias}.purchase_price, 0), 0)
+    WHEN lower(COALESCE(${accountAlias}.entry_source,'')) = 'bulk_inferred'
+      THEN GREATEST(COALESCE(${bulkTracePrice}, ${accountAlias}.purchase_price, 0), 0)
+    ELSE COALESCE(
+      NULLIF(${bulkTracePrice}, 0),
+      NULLIF(${accountAlias}.purchase_price, 0),
+      ${effectiveMotherUnitCostSql(motherAlias)},
+      0
+    )
+  END`;
 }
 
 function deriveMotherUnitCost(row = {}, actualProfileCount = 0) {
@@ -2260,6 +2268,23 @@ async function initDatabase() {
 
   await pool.query(`ALTER TABLE admin_panels ADD COLUMN IF NOT EXISTS slug TEXT`);
   await pool.query(`ALTER TABLE admin_panels ADD COLUMN IF NOT EXISTS owner_user_id INTEGER`);
+
+  // Datos bancarios editables por cada administrador; 0 representa al admin principal.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS bank_transfer_settings (
+      owner_admin_id INTEGER PRIMARY KEY DEFAULT 0,
+      bank_name TEXT NOT NULL DEFAULT '',
+      bank_holder TEXT NOT NULL DEFAULT '',
+      bank_clabe TEXT NOT NULL DEFAULT '',
+      payment_concept TEXT NOT NULL DEFAULT '',
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `);
+  await pool.query(`
+    INSERT INTO bank_transfer_settings (owner_admin_id, bank_name, bank_holder, bank_clabe, payment_concept)
+    SELECT 0, 'Mercado Pago W', 'Pedro Garcia Diaz', '722969020555596471', 'ropa o comida'
+    WHERE NOT EXISTS (SELECT 1 FROM bank_transfer_settings WHERE owner_admin_id = 0)
+  `);
   await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_panels_slug_unique ON admin_panels (lower(slug)) WHERE slug IS NOT NULL AND slug <> ''`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS panel_invites (
@@ -5006,6 +5031,10 @@ app.post(["/api/admin/inventario/bulk-upload", "/api/admin/inventory/bulk-upload
       const parsedPurchasePrice = normalizePurchasePrice(precioCompra);
       if (parsedPurchasePrice === undefined) {
         errors.push(`Fila ${rowNumber}: precio_compra debe ser un número mayor o igual a 0.`);
+        continue;
+      }
+      if (parsedPurchasePrice === null) {
+        errors.push(`Fila ${rowNumber}: falta precio_compra. Cada cuenta importada debe llevar su costo individual en el Excel.`);
         continue;
       }
       if (costoCuentaMadre === undefined) {
@@ -8307,12 +8336,28 @@ app.get('/api/admin/master/users/:userId/overview', authMiddleware, adminMiddlew
                          COUNT(*) FILTER (WHERE o.status='exito')::int AS successful_orders,
                          COUNT(*) FILTER (WHERE o.status IN ('accion_en_espera','en_proceso','pre_alta'))::int AS pending_orders,
                          COALESCE(SUM(o.amount) FILTER (WHERE o.status='exito'),0)::numeric AS revenue,
-                         COALESCE(SUM(COALESCE(NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0)) FILTER (WHERE o.status='exito'),0)::numeric AS cost
+                         COALESCE(SUM(CASE WHEN EXISTS (
+                           SELECT 1 FROM platform_accounts bpa WHERE lower(COALESCE(bpa.entry_source,'')) IN ('bulk_csv','bulk_inferred')
+                             AND (bpa.assigned_order_id=o.id OR bpa.id=o.assigned_platform_account_id
+                               OR EXISTS(SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=bpa.id))
+                         ) THEN COALESCE((SELECT SUM(${effectivePlatformAccountPurchaseCostSql('cpa','cma')}) FROM platform_accounts cpa
+                           LEFT JOIN mother_accounts cma ON cma.id=cpa.mother_account_id
+                           WHERE cpa.assigned_order_id=o.id OR cpa.id=o.assigned_platform_account_id
+                             OR EXISTS(SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=cpa.id)),0)
+                         ELSE COALESCE(NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0) END) FILTER (WHERE o.status='exito'),0)::numeric AS cost
                   FROM orders o LEFT JOIN products p ON p.id=o.product_id
                   WHERE o.user_id=$1 AND (($2::int IS NULL AND (o.owner_admin_id IS NULL OR o.owner_admin_id=0)) OR o.owner_admin_id=$2)`,[userId,ownerId]),
       pool.query(`SELECT o.id,o.amount,o.status,o.created_at,o.refunded,o.payment_source,o.admin_quick_sale,
                          COALESCE(NULLIF(o.product_name_snapshot,''),p.name,'Producto') AS product_name,
-                         COALESCE(NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0) AS effective_cost
+                         CASE WHEN EXISTS (
+                           SELECT 1 FROM platform_accounts bpa WHERE lower(COALESCE(bpa.entry_source,'')) IN ('bulk_csv','bulk_inferred')
+                             AND (bpa.assigned_order_id=o.id OR bpa.id=o.assigned_platform_account_id
+                               OR EXISTS(SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=bpa.id))
+                         ) THEN COALESCE((SELECT SUM(${effectivePlatformAccountPurchaseCostSql('cpa','cma')}) FROM platform_accounts cpa
+                           LEFT JOIN mother_accounts cma ON cma.id=cpa.mother_account_id
+                           WHERE cpa.assigned_order_id=o.id OR cpa.id=o.assigned_platform_account_id
+                             OR EXISTS(SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=cpa.id)),0)
+                         ELSE COALESCE(NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0) END AS effective_cost
                   FROM orders o LEFT JOIN products p ON p.id=o.product_id
                   WHERE o.user_id=$1 AND (($2::int IS NULL AND (o.owner_admin_id IS NULL OR o.owner_admin_id=0)) OR o.owner_admin_id=$2)
                   ORDER BY o.id DESC LIMIT 80`,[userId,ownerId]),
@@ -8686,12 +8731,15 @@ app.get('/api/admin/master/finance-summary', authMiddleware, adminMiddleware, ma
       pool.query(`WITH base AS (
         SELECT o.id,o.amount,GREATEST(COALESCE(o.quantity,1),1)::int AS qty,o.product_cost_snapshot,COALESCE(p.cost_price,0) AS product_cost,
                COALESCE((SELECT SUM(${effectivePlatformAccountCostSql('pa','ma')}) FROM platform_accounts pa LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
-                 WHERE COALESCE(pa.owner_admin_id,0)=0 AND (pa.assigned_order_id=o.id OR pa.id=o.assigned_platform_account_id OR EXISTS(SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=pa.id))),0) AS inventory_cost
+                 WHERE COALESCE(pa.owner_admin_id,0)=0 AND (pa.assigned_order_id=o.id OR pa.id=o.assigned_platform_account_id OR EXISTS(SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=pa.id))),0) AS inventory_cost,
+               EXISTS(SELECT 1 FROM platform_accounts pa WHERE COALESCE(pa.owner_admin_id,0)=0 AND lower(COALESCE(pa.entry_source,'')) IN ('bulk_csv','bulk_inferred')
+                 AND (pa.assigned_order_id=o.id OR pa.id=o.assigned_platform_account_id OR EXISTS(SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=pa.id))) AS has_bulk_inventory
         FROM orders o LEFT JOIN products p ON p.id=o.product_id
         WHERE o.status='exito' AND COALESCE(o.owner_admin_id,0)=0
           AND ((o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'America/Mexico_City')::date BETWEEN $1::date AND $2::date
       ), calc AS (
-        SELECT *,COALESCE(NULLIF(product_cost_snapshot,0),NULLIF(inventory_cost,0),NULLIF(product_cost,0)*qty,0) AS effective_cost FROM base
+        SELECT *,CASE WHEN has_bulk_inventory THEN COALESCE(inventory_cost,0)
+                      ELSE COALESCE(NULLIF(inventory_cost,0),NULLIF(product_cost_snapshot,0),NULLIF(product_cost,0)*qty,0) END AS effective_cost FROM base
       )
       SELECT COUNT(*)::int orders,COALESCE(SUM(amount),0)::numeric gross_sales,COALESCE(SUM(effective_cost),0)::numeric sale_cost FROM calc`,[startDate,endDate]),
       pool.query(`SELECT COALESCE(SUM(${effectivePlatformAccountCostSql('pa','ma')}),0)::numeric replacement_cost,COUNT(*)::int replacements
@@ -8799,24 +8847,26 @@ app.get("/api/admin/master/operations", authMiddleware, adminMiddleware, mainAdm
                                OR translate(lower(COALESCE(NULLIF(TRIM(o.product_name_snapshot), ''), NULLIF(TRIM(o.current_product_name), ''), '')), 'áéíóúü', 'aeiouu') LIKE '%tramite%'
                              )
                              THEN COALESCE(NULLIF(o.product_cost_snapshot, 0), NULLIF(o.current_product_cost, 0), 0)
+                             WHEN EXISTS (
+                               SELECT 1 FROM platform_accounts bulk_pa
+                               WHERE COALESCE(bulk_pa.owner_admin_id,0)=0
+                                 AND lower(COALESCE(bulk_pa.entry_source,'')) IN ('bulk_csv','bulk_inferred')
+                                 AND (bulk_pa.assigned_order_id=o.id OR bulk_pa.id=o.assigned_platform_account_id
+                                   OR EXISTS (SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=bulk_pa.id))
+                             ) THEN COALESCE((
+                               SELECT SUM(${effectivePlatformAccountCostSql('pa','ma')})
+                               FROM platform_accounts pa LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
+                               WHERE COALESCE(pa.owner_admin_id,0)=0
+                                 AND (pa.assigned_order_id=o.id OR pa.id=o.assigned_platform_account_id
+                                   OR EXISTS (SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=pa.id))
+                             ),0)
                              ELSE COALESCE(
-                               NULLIF((
-                                 SELECT SUM(${effectivePlatformAccountCostSql('pa','ma')})
-                                 FROM platform_accounts pa
-                                 LEFT JOIN mother_accounts ma ON ma.id = pa.mother_account_id
+                               NULLIF((SELECT SUM(${effectivePlatformAccountCostSql('pa','ma')})
+                                 FROM platform_accounts pa LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
                                  WHERE COALESCE(pa.owner_admin_id,0)=0
-                                   AND (
-                                     pa.assigned_order_id = o.id
-                                     OR pa.id = o.assigned_platform_account_id
-                                     OR EXISTS (
-                                       SELECT 1 FROM account_recovery_log arl
-                                       WHERE arl.order_id = o.id AND arl.account_id = pa.id
-                                     )
-                                   )
-                               ), 0),
-                               NULLIF(o.product_cost_snapshot, 0),
-                               NULLIF(o.current_product_cost, 0),
-                               0
+                                   AND (pa.assigned_order_id=o.id OR pa.id=o.assigned_platform_account_id
+                                     OR EXISTS (SELECT 1 FROM account_recovery_log arl WHERE arl.order_id=o.id AND arl.account_id=pa.id))),0),
+                               NULLIF(o.product_cost_snapshot,0), NULLIF(o.current_product_cost,0), 0
                              )
                            END AS effective_cost
                     FROM todays o
@@ -9630,7 +9680,6 @@ app.get("/api/admin/subadmin-prices/:userId", authMiddleware, adminMiddleware, a
          LEFT JOIN mother_accounts ma ON ma.id = pa.mother_account_id
          WHERE lower(trim(COALESCE(pa.product_name,''))) = lower(trim(products.name))
            AND COALESCE(pa.owner_admin_id,0)=0
-           AND (${effectivePlatformAccountPurchaseCostSql('pa','ma')}) > 0
          ORDER BY pa.created_at DESC, pa.id DESC
          LIMIT 1
        ) latest_inventory ON TRUE
@@ -10695,7 +10744,9 @@ app.get('/api/admin/profit-quality', authMiddleware, adminMiddleware, mainAdminM
          p.name AS current_product_name,
          COALESCE(p.price, 0) AS admin_list_price,
          COALESCE(p.cost_price, 0) AS current_product_cost,
-         COALESCE(NULLIF(sale_inventory_cost.inventory_cost, 0), NULLIF(o.product_cost_snapshot, 0), 0) AS effective_inventory_cost,
+         CASE WHEN COALESCE(sale_inventory_cost.bulk_inventory_count,0) > 0
+              THEN COALESCE(sale_inventory_cost.inventory_cost,0)
+              ELSE COALESCE(NULLIF(sale_inventory_cost.inventory_cost, 0), NULLIF(o.product_cost_snapshot, 0), 0) END AS effective_inventory_cost,
          COALESCE(refunds.refund_amount, 0) AS refund_amount,
          COALESCE(earnings.final_earning, 0) AS distributor_final_earning,
          COALESCE(earnings.movement_count, 0)::int AS distributor_earning_movements
@@ -10704,7 +10755,8 @@ app.get('/api/admin/profit-quality', authMiddleware, adminMiddleware, mainAdminM
        LEFT JOIN users distributor ON distributor.id = u.owner_user_id
        LEFT JOIN products p ON p.id = o.product_id
        LEFT JOIN LATERAL (
-         SELECT COALESCE(SUM(${effectivePlatformAccountPurchaseCostSql('pa','ma')}), 0)::numeric AS inventory_cost
+         SELECT COALESCE(SUM(${effectivePlatformAccountPurchaseCostSql('pa','ma')}), 0)::numeric AS inventory_cost,
+                COUNT(*) FILTER (WHERE lower(COALESCE(pa.entry_source,'')) IN ('bulk_csv','bulk_inferred'))::int AS bulk_inventory_count
          FROM platform_accounts pa
          LEFT JOIN mother_accounts ma ON ma.id = pa.mother_account_id
          WHERE pa.assigned_order_id = o.id
@@ -11403,14 +11455,18 @@ app.get('/api/admin/seller-performance-report', authMiddleware, adminMiddleware,
         : `to_char(${dateExpr}, 'YYYY-MM-DD')`;
     const saleProductName = `COALESCE(NULLIF(o.product_name_snapshot,''),p.name,'Producto')`;
     const inventoryCostJoin = `LEFT JOIN LATERAL (
-      SELECT COALESCE(SUM(${effectivePlatformAccountPurchaseCostSql('pa','ma')}),0)::numeric AS inventory_cost
+      SELECT COALESCE(SUM(${effectivePlatformAccountPurchaseCostSql('pa','ma')}),0)::numeric AS inventory_cost,
+             COUNT(*) FILTER (WHERE lower(COALESCE(pa.entry_source,'')) IN ('bulk_csv','bulk_inferred'))::int AS bulk_inventory_count
       FROM (SELECT DISTINCT pa0.id FROM platform_accounts pa0
         WHERE (pa0.assigned_order_id=o.id OR pa0.id=o.assigned_platform_account_id OR pa0.id IN (SELECT arl.account_id FROM account_recovery_log arl WHERE arl.order_id=o.id))
           AND lower(trim(COALESCE(NULLIF(pa0.product_name,''),NULLIF(pa0.platform,''),'')))=lower(trim(${saleProductName}))
       ) picked JOIN platform_accounts pa ON pa.id=picked.id
       LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id
     ) sale_inventory_cost ON TRUE`;
-    const costExpr = `COALESCE(NULLIF(sale_inventory_cost.inventory_cost,0),NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0)`;
+    const costExpr = `CASE
+      WHEN COALESCE(sale_inventory_cost.bulk_inventory_count,0) > 0 THEN COALESCE(sale_inventory_cost.inventory_cost,0)
+      ELSE COALESCE(NULLIF(sale_inventory_cost.inventory_cost,0),NULLIF(o.product_cost_snapshot,0),NULLIF(p.cost_price,0),0)
+    END`;
     const base = `FROM orders o JOIN users u ON u.id=o.user_id JOIN products p ON p.id=o.product_id
       ${inventoryCostJoin}
       WHERE o.status='exito' AND COALESCE(o.refunded,0)=0
@@ -11483,7 +11539,8 @@ app.get("/api/admin/sales-report", authMiddleware, adminMiddleware, async (req, 
     // Solo si no existe vínculo con inventario se usan los snapshots/fallbacks.
     const inventoryCostJoin = `
       LEFT JOIN LATERAL (
-        SELECT COALESCE(SUM(${effectivePlatformAccountPurchaseCostSql('pa','ma')}), 0)::numeric AS inventory_cost
+        SELECT COALESCE(SUM(${effectivePlatformAccountPurchaseCostSql('pa','ma')}), 0)::numeric AS inventory_cost,
+               COUNT(*) FILTER (WHERE lower(COALESCE(pa.entry_source,'')) IN ('bulk_csv','bulk_inferred'))::int AS bulk_inventory_count
         FROM (
           SELECT DISTINCT pa0.id
           FROM platform_accounts pa0
@@ -11518,6 +11575,8 @@ app.get("/api/admin/sales-report", authMiddleware, adminMiddleware, async (req, 
     const costExpr = `CASE
       WHEN ${tramiteExpr}
         THEN COALESCE(NULLIF(orders.product_cost_snapshot, 0), NULLIF(products.cost_price, 0), 0)
+      WHEN COALESCE(sale_inventory_cost.bulk_inventory_count,0) > 0
+        THEN COALESCE(sale_inventory_cost.inventory_cost,0)
       WHEN lower(COALESCE(products.product_type, '')) IN ('streaming_auto','combo_auto')
         THEN COALESCE(NULLIF(sale_inventory_cost.inventory_cost, 0), NULLIF(orders.product_cost_snapshot, 0), 0)
       ELSE COALESCE(NULLIF(sale_inventory_cost.inventory_cost, 0), NULLIF(orders.product_cost_snapshot, 0), NULLIF(products.cost_price, 0), 0)
@@ -12183,33 +12242,80 @@ app.get("/api/admin/user-history", authMiddleware, adminMiddleware, async (req, 
 app.get("/api/bank-info", authMiddleware, async (req, res) => {
   try {
     const viewer = await getViewerContext(req.user.id);
-    let panel = null;
+    const ownerAdminId = Number(viewer?.owner_admin_id || 0);
+    const saved = await pool.query(
+      `SELECT bank_name, bank_holder, bank_clabe, payment_concept
+       FROM bank_transfer_settings WHERE owner_admin_id = $1 LIMIT 1`,
+      [ownerAdminId]
+    );
+    if (saved.rows[0]) return res.json(saved.rows[0]);
 
-    if (viewer?.is_panel_admin) {
-      panel = await getAdminPanelForEmail(viewer.email);
-    } else if (viewer?.owner_user_id) {
-      const ownerResult = await pool.query(`SELECT email FROM users WHERE id = $1`, [viewer.owner_user_id]);
-      panel = await getAdminPanelForEmail(ownerResult.rows[0]?.email || "");
-    }
-
-    if (panel) {
-      return res.json({
-        bank_name: panel.bank_name || "",
-        bank_holder: panel.bank_holder || "",
-        bank_clabe: panel.bank_clabe || "",
-        payment_concept: panel.payment_concept || ""
+    // Compatibilidad con paneles creados antes de esta configuración.
+    if (viewer?.is_panel_admin || viewer?.owner_is_panel_admin) {
+      const panel = viewer.is_panel_admin
+        ? await getAdminPanelForUserId(req.user.id)
+        : await getAdminPanelForUserId(viewer.owner_user_id);
+      if (panel) return res.json({
+        bank_name: panel.bank_name || '', bank_holder: panel.bank_holder || '',
+        bank_clabe: panel.bank_clabe || '', payment_concept: panel.payment_concept || ''
       });
     }
-
-    res.json({
-      bank_name: "Mercado Pago W",
-      bank_holder: "Pedro Garcia Diaz",
-      bank_clabe: "722969020555596471",
-      payment_concept: "ropa o comida"
-    });
+    return res.json({ bank_name: '', bank_holder: '', bank_clabe: '', payment_concept: '' });
   } catch (err) {
     console.error("Error cargando datos bancarios:", err.message);
     res.status(500).json({ error: "Error cargando datos bancarios" });
+  }
+});
+
+// ADMIN: CONSULTAR Y MODIFICAR LOS DATOS BANCARIOS QUE VEN SUS VENDEDORES
+app.get("/api/admin/bank-info", authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const ownerAdminId = req.isPanelAdmin ? Number(req.user.id) : 0;
+    const saved = await pool.query(
+      `SELECT bank_name, bank_holder, bank_clabe, payment_concept
+       FROM bank_transfer_settings WHERE owner_admin_id = $1 LIMIT 1`, [ownerAdminId]
+    );
+    if (saved.rows[0]) return res.json(saved.rows[0]);
+    if (req.isPanelAdmin) {
+      const panel = await getAdminPanelForUserId(req.user.id);
+      return res.json({ bank_name: panel?.bank_name || '', bank_holder: panel?.bank_holder || '', bank_clabe: panel?.bank_clabe || '', payment_concept: panel?.payment_concept || '' });
+    }
+    return res.json({ bank_name: '', bank_holder: '', bank_clabe: '', payment_concept: '' });
+  } catch (err) {
+    console.error('Error consultando configuración bancaria:', err.message);
+    res.status(500).json({ error: 'No se pudieron consultar los datos bancarios' });
+  }
+});
+
+app.put("/api/admin/bank-info", authMiddleware, adminMiddleware, async (req, res) => {
+  const bankName = String(req.body?.bank_name || '').trim().slice(0, 120);
+  const bankHolder = String(req.body?.bank_holder || '').trim().slice(0, 160);
+  const bankClabe = String(req.body?.bank_clabe || '').trim().slice(0, 80);
+  const paymentConcept = String(req.body?.payment_concept || '').trim().slice(0, 160);
+  if (!bankName || !bankHolder || !bankClabe) {
+    return res.status(400).json({ error: 'Banco, titular y CLABE/cuenta son obligatorios' });
+  }
+  try {
+    const ownerAdminId = req.isPanelAdmin ? Number(req.user.id) : 0;
+    await pool.query(
+      `INSERT INTO bank_transfer_settings (owner_admin_id, bank_name, bank_holder, bank_clabe, payment_concept, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       ON CONFLICT (owner_admin_id) DO UPDATE SET
+         bank_name = EXCLUDED.bank_name, bank_holder = EXCLUDED.bank_holder,
+         bank_clabe = EXCLUDED.bank_clabe, payment_concept = EXCLUDED.payment_concept, updated_at = NOW()`,
+      [ownerAdminId, bankName, bankHolder, bankClabe, paymentConcept]
+    );
+    // Mantener sincronizados los campos históricos de admin_panels.
+    if (req.isPanelAdmin) {
+      await pool.query(
+        `UPDATE admin_panels SET bank_name = $1, bank_holder = $2, bank_clabe = $3, payment_concept = $4, updated_at = NOW()
+         WHERE owner_user_id = $5`, [bankName, bankHolder, bankClabe, paymentConcept, ownerAdminId]
+      );
+    }
+    res.json({ message: 'Datos bancarios actualizados. Tus vendedores ya verán la nueva información.', bank_name: bankName, bank_holder: bankHolder, bank_clabe: bankClabe, payment_concept: paymentConcept });
+  } catch (err) {
+    console.error('Error guardando configuración bancaria:', err.message);
+    res.status(500).json({ error: 'No se pudieron guardar los datos bancarios' });
   }
 });
 
@@ -12696,8 +12802,11 @@ async function loadSupplierPerformance(start, end) {
       SELECT lower(trim(COALESCE(ma.provider_name,''))) AS skey,
              COUNT(*)::int AS sales,
              COALESCE(SUM(mo.amount),0)::numeric AS revenue,
-             COALESCE(SUM(COALESCE(NULLIF((${effectivePlatformAccountPurchaseCostSql('pa','ma')}),0), NULLIF(mo.product_cost_snapshot,0),
-               NULLIF(p.cost_price,0),0)),0)::numeric AS sold_cost
+             COALESCE(SUM(CASE
+               WHEN lower(COALESCE(pa.entry_source,'')) IN ('bulk_csv','bulk_inferred')
+                 THEN COALESCE(${effectivePlatformAccountPurchaseCostSql('pa','ma')},0)
+               ELSE COALESCE(NULLIF((${effectivePlatformAccountPurchaseCostSql('pa','ma')}),0), NULLIF(mo.product_cost_snapshot,0), NULLIF(p.cost_price,0),0)
+             END),0)::numeric AS sold_cost
         FROM mapped_orders mo
         LEFT JOIN platform_accounts pa ON pa.id=mo.account_id
         LEFT JOIN mother_accounts ma ON ma.id=pa.mother_account_id

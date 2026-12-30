@@ -745,6 +745,20 @@
           <div id="adminProfitQualityCard" class="dash-card clickable hidden" onclick="showSection('profit-quality')"><div class="dash-icon">💹</div><div><div class="dash-label">Rentabilidad y calidad</div><div class="small-text">Cuentas · proveedores · fallas</div></div></div>
         </div>
         <div id="adminUsersPanel" class="panel"><div class="panel-head"><h2>Usuarios / vendedores registrados</h2></div><div class="row"><div><h3>Agregar saldo</h3><select id="balanceUserSelect"></select><input id="balanceUserId" type="number" placeholder="ID del usuario" /><input id="balanceAmount" type="number" step="0.01" placeholder="Cantidad" /><input id="balanceNote" placeholder="Nota" /><div class="two-row"><button class="green-btn" onclick="addBalance()">Agregar saldo</button><button class="danger-btn" onclick="removeBalance()">Quitar saldo</button></div><button id="adminResetPasswordBtn" class="primary-btn" style="margin-top:10px" onclick="botonDePanico()">🔑 Resetear Contraseña</button></div><div><h3>Usuarios</h3><div id="usersList"></div></div></div></div>
+        <div id="adminBankSettingsPanel" class="panel">
+          <div class="panel-head">
+            <div><h2>🏦 Datos bancarios para compra de saldo</h2><p class="small-text">Estos datos aparecerán en la sección “Cargar saldo” de tus vendedores. Puedes actualizarlos cuando cambies de banco o cuenta.</p></div>
+            <button class="outline-btn" style="width:auto" onclick="loadAdminBankSettings()">Recargar</button>
+          </div>
+          <div class="row">
+            <div><label class="field-label" for="adminBankName">Banco</label><input id="adminBankName" maxlength="120" placeholder="Ej. BBVA, Mercado Pago, Klar" />
+              <label class="field-label" for="adminBankHolder">Titular de la cuenta</label><input id="adminBankHolder" maxlength="160" placeholder="Nombre del titular" /></div>
+            <div><label class="field-label" for="adminBankClabe">CLABE o número de cuenta</label><input id="adminBankClabe" maxlength="80" placeholder="CLABE o cuenta" />
+              <label class="field-label" for="adminPaymentConcept">Concepto de pago</label><input id="adminPaymentConcept" maxlength="160" placeholder="Ej. Recarga + nombre del vendedor" /></div>
+          </div>
+          <button class="green-btn" style="margin-top:12px" onclick="saveAdminBankSettings()">Guardar datos bancarios</button>
+          <p id="adminBankSettingsStatus" class="small-text" aria-live="polite"></p>
+        </div>
         <div id="adminSellerActivityPanel" class="panel">
   <div class="panel-head">
     <div>
@@ -990,7 +1004,7 @@
 <script src="user-orders-balance.js?v=10"></script>
 <script src="admin-commerce.js?v=9"></script>
 <script src="dashboard-stock-alerts.js?v=4"></script>
-<script src="app.js?v=33"></script>
+<script src="app.js?v=34"></script>
 <script src="quarantine.js?v=3"></script>
 <script src="admin-users-distributor.js?v=12"></script>
 <script src="admin-user-activity.js?v=1"></script>

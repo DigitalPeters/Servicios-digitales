@@ -2386,6 +2386,36 @@ openOrdersFromDashboard = function(){
   showSection('orders');
 };
 
+async function loadAdminBankSettings(){
+  const status=document.getElementById('adminBankSettingsStatus');
+  try{
+    const info=await api('/api/admin/bank-info');
+    const fields={adminBankName:info.bank_name,adminBankHolder:info.bank_holder,adminBankClabe:info.bank_clabe,adminPaymentConcept:info.payment_concept};
+    Object.entries(fields).forEach(([id,value])=>{const el=document.getElementById(id);if(el)el.value=value||'';});
+    if(status)status.textContent='Datos bancarios cargados.';
+  }catch(e){if(status)status.textContent=e.message||'No se pudieron cargar los datos bancarios.';}
+}
+
+async function saveAdminBankSettings(){
+  const status=document.getElementById('adminBankSettingsStatus');
+  const payload={bank_name:document.getElementById('adminBankName')?.value||'',bank_holder:document.getElementById('adminBankHolder')?.value||'',bank_clabe:document.getElementById('adminBankClabe')?.value||'',payment_concept:document.getElementById('adminPaymentConcept')?.value||''};
+  if(!payload.bank_name.trim()||!payload.bank_holder.trim()||!payload.bank_clabe.trim()){
+    if(status)status.textContent='Completa banco, titular y CLABE/cuenta antes de guardar.';return;
+  }
+  try{
+    if(status)status.textContent='Guardando…';
+    const result=await api('/api/admin/bank-info',{method:'PUT',body:JSON.stringify(payload)});
+    if(status)status.textContent=result.message||'Datos bancarios guardados.';
+    await loadBankInfoForPanel();
+  }catch(e){if(status)status.textContent=e.message||'No se pudieron guardar los datos.';}
+}
+window.loadAdminBankSettings=loadAdminBankSettings;
+window.saveAdminBankSettings=saveAdminBankSettings;
+
+registerSectionHook(function adminBankSettingsSectionHook(name){
+  if(name==='admin' && typeof isAnyAdminUserPanel==='function' && isAnyAdminUserPanel()) loadAdminBankSettings();
+});
+
 async function loadBankInfoForPanel(){
   try{
     const info=await api('/api/bank-info');
